@@ -272,7 +272,10 @@ fn verify_candidate(root: &Path, file: &Path) -> Result<(), String> {
         &[
             "workspace",
             "add",
-            "--no-colocate",
+            // Documentation checks need the selected Git index and history.
+            "--colocate",
+            "--sparse-patterns",
+            "full",
             "-r",
             id,
             work.to_str().ok_or("non-UTF8 path")?,
@@ -281,12 +284,13 @@ fn verify_candidate(root: &Path, file: &Path) -> Result<(), String> {
     )?;
     let mut coverage_manifest = None;
     let result: Result<(), String> = (|| {
-        if !output(
-            "jj",
-            &["diff", "--from", id, "--to", "@", "--summary"],
-            &work,
-        )?
-        .is_empty()
+        if output("git", &["rev-parse", "HEAD"], &work)? != id
+            || !output(
+                "jj",
+                &["diff", "--from", id, "--to", "@", "--summary"],
+                &work,
+            )?
+            .is_empty()
         {
             return Err("materialization differs".into());
         }
