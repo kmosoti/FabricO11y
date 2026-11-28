@@ -1322,3 +1322,70 @@ fn scoped_cursor_survives_restart_and_hints_coalesce() {
     stop.store(true, Ordering::SeqCst);
     server.join().unwrap();
 }
+
+#[test]
+fn canonical_admission_overload_refuses_without_advancing_custody() {
+    let root = tempfile::tempdir().unwrap();
+    let running = start_observed(&config(root.path()));
+    let first = proposal(1, 'a');
+    let second = proposal(2, 'b');
+    let ingest = |source_id, raw: &str| Request::Ingest {
+        origin: "origin".into(),
+        records: vec![ForwardRecord {
+            source_id,
+            raw: raw.into(),
+        }],
+    };
+    let read = |through| Request::Read {
+        origin: "origin".into(),
+        after: 0,
+        through,
+        limit: 2,
+    };
+    assert!(matches!(
+        exchange(&running.address, NODE, &ingest(1, &first)),
+        Response::Committed { through: 1, .. }
+    ));
+
+    // An explicit held storage permit makes overload deterministic. Both
+    // callers use ordinary authenticated routes and the product deadline.
+    let held = running.reads.admission.lock();
+    for request in [&read(1), &ingest(2, &second)] {
+        assert!(matches!(
+            exchange(&running.address, NODE, request),
+            Response::Error { error } if error == "canonical storage admission deadline"
+        ));
+    }
+    drop(held);
+
+    assert!(matches!(
+        exchange(&running.address, NODE, &read(2)),
+        Response::Error { error } if error == "requested canonical read fence unavailable"
+    ));
+    let Response::Rows { rows } = exchange(&running.address, NODE, &read(1)) else {
+        panic!("committed prefix unavailable after releasing admission");
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (rows[0].source_id, rows[0].raw.as_str()),
+        (1, first.as_str())
+    );
+    assert!(matches!(
+        exchange(&running.address, NODE, &ingest(2, &second)),
+        Response::Committed { through: 2, .. }
+    ));
+    let Response::Rows { rows } = exchange(&running.address, NODE, &read(2)) else {
+        panic!("recovered records unavailable");
+    };
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (rows[0].source_id, rows[0].raw.as_str()),
+        (1, first.as_str())
+    );
+    assert_eq!(
+        (rows[1].source_id, rows[1].raw.as_str()),
+        (2, second.as_str())
+    );
+    running.stop.store(true, Ordering::Release);
+    running.task.join().unwrap();
+}
