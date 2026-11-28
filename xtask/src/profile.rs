@@ -600,7 +600,106 @@ fn collection_output_complete(stdout: &[u8], plan: &CollectionPlan) -> bool {
                 ]
                 .iter()
                 .all(|key| reading_available(&workloads[0][*key]))
+                && resource_measurements_well_formed(&workloads[0])
         })
+}
+
+fn typed_measurement(reading: &serde_json::Value, content: &str) -> bool {
+    match reading["state"].as_str() {
+        Some("available") => reading[content].as_u64().is_some(),
+        Some("missing" | "invalid" | "unavailable") => reading.get(content).is_none(),
+        _ => false,
+    }
+}
+
+fn measurement_pair(pair: &serde_json::Value, content: &str, has_delta: bool) -> bool {
+    typed_measurement(&pair["before"], content)
+        && typed_measurement(&pair["after"], content)
+        && (!has_delta || typed_measurement(&pair["delta"], content))
+}
+
+fn typed_device_counters(reading: &serde_json::Value) -> bool {
+    match reading["state"].as_str() {
+        Some("available") => reading["devices"].as_object().is_some_and(|devices| {
+            !devices.is_empty()
+                && devices.iter().all(|(device, value)| {
+                    let mut parts = device.split(':');
+                    parts.next().is_some_and(|part| {
+                        !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+                    }) && parts.next().is_some_and(|part| {
+                        !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+                    }) && parts.next().is_none()
+                        && value.as_u64().is_some()
+                })
+        }),
+        Some("missing" | "invalid" | "unavailable") => reading.get("devices").is_none(),
+        _ => false,
+    }
+}
+
+fn device_counter_pair(pair: &serde_json::Value) -> bool {
+    if !(typed_device_counters(&pair["before"])
+        && typed_device_counters(&pair["after"])
+        && typed_device_counters(&pair["delta"]))
+    {
+        return false;
+    }
+    if ["before", "after", "delta"]
+        .iter()
+        .all(|field| pair[field]["state"] == "available")
+    {
+        let keys = |field: &str| {
+            pair[field]["devices"]
+                .as_object()
+                .map(|devices| devices.keys().collect::<std::collections::BTreeSet<_>>())
+        };
+        keys("before") == keys("after") && keys("after") == keys("delta")
+    } else {
+        true
+    }
+}
+
+fn typed_cgroup_identity(reading: &serde_json::Value) -> bool {
+    match reading["state"].as_str() {
+        Some("available") => {
+            reading["identity"]["path"]
+                .as_str()
+                .is_some_and(|path| path.starts_with('/') && !path.chars().any(char::is_control))
+                && reading["identity"]["device"].as_u64().is_some()
+                && reading["identity"]["inode"].as_u64().is_some()
+        }
+        Some("unavailable") => reading.get("identity").is_none(),
+        _ => false,
+    }
+}
+
+fn resource_measurements_well_formed(workload: &serde_json::Value) -> bool {
+    let metrics = &workload["cgroup_resource_measurements"];
+    if metrics["scope"] != "this transient collection-resources cgroup and descendants"
+        || metrics["sampling"].as_str().is_none()
+        || !typed_cgroup_identity(&metrics["cgroup_identity"]["before"])
+        || !typed_cgroup_identity(&metrics["cgroup_identity"]["after"])
+        || !measurement_pair(&metrics["cgroup_file_cache_bytes"], "bytes", false)
+        || !measurement_pair(&metrics["cgroup_cpu_time_ns"], "value", true)
+        || !device_counter_pair(&metrics["cgroup_io_stat_write_bytes_by_device"])
+    {
+        return false;
+    }
+    if metrics["cgroup_identity"]["before"]["state"] == "available"
+        && metrics["cgroup_identity"]["after"]["state"] == "available"
+        && metrics["cgroup_identity"]["before"]["identity"]
+            != metrics["cgroup_identity"]["after"]["identity"]
+    {
+        return metrics["cgroup_cpu_time_ns"]["delta"]["state"] == "invalid"
+            && metrics["cgroup_io_stat_write_bytes_by_device"]["delta"]["state"] == "invalid";
+    }
+    if metrics["cgroup_identity"]["before"]["state"] != "available"
+        || metrics["cgroup_identity"]["after"]["state"] != "available"
+    {
+        return metrics["cgroup_cpu_time_ns"]["delta"]["state"] == "unavailable"
+            && metrics["cgroup_io_stat_write_bytes_by_device"]["delta"]["state"] == "unavailable";
+    }
+    true
 }
 
 fn reading_available(reading: &serde_json::Value) -> bool {
@@ -638,6 +737,28 @@ fn collection_sample_metrics(stdout: &[u8]) -> Option<std::collections::BTreeMap
     ] {
         if let Some(value) = report[name]["bytes"].as_u64() {
             metrics.insert(format!("runner.{name}"), value);
+        }
+    }
+    for (metric, content, fields) in [
+        ("cgroup_file_cache_bytes", "bytes", ["before", "after", ""]),
+        ("cgroup_cpu_time_ns", "value", ["before", "after", "delta"]),
+    ] {
+        let pair = &workload["cgroup_resource_measurements"][metric];
+        for field in fields.into_iter().filter(|field| !field.is_empty()) {
+            if let Some(value) = pair[field][content].as_u64() {
+                metrics.insert(format!("workload.{metric}.{field}"), value);
+            }
+        }
+    }
+    let io = &workload["cgroup_resource_measurements"]["cgroup_io_stat_write_bytes_by_device"];
+    if let Some(devices) = io["delta"]["devices"].as_object() {
+        for (device, value) in devices {
+            if let Some(value) = value.as_u64() {
+                metrics.insert(
+                    format!("workload.cgroup_io_stat_write_bytes_by_device.delta.{device}"),
+                    value,
+                );
+            }
         }
     }
     Some(metrics)
@@ -869,6 +990,8 @@ fn collection(args: &[&str], root: &Path) -> Result<(), String> {
                 "-p",
                 "MemoryMax=512M",
                 "-p",
+                "MemorySwapMax=0",
+                "-p",
                 "CPUQuota=15%",
                 "-p",
                 "IOWeight=30",
@@ -1005,12 +1128,13 @@ fn collection(args: &[&str], root: &Path) -> Result<(), String> {
             "benchmark_manifest": benchmark_manifest, "resource_manifest": resource_manifest,
             "workload": { "case": plan.case, "slots": plan.slots, "record_capacity_bytes": plan.record_capacity_bytes, "producers": plan.producers, "warmups": plan.warmups, "measured_repetitions": plan.measured_repeats },
             "measured_disposition_counts": measured_counts,
-            "requested_service_settings": { "slice": "fabrico11y.slice", "TMPDIR": "/data/tmp", "MemoryHigh": "256M", "MemoryMax": "512M", "CPUQuota": "15%", "IOWeight": 30, "TasksMax": 64, "RuntimeMaxSec": 120, "TimeoutStopSec": 5, "client_timeout_seconds": 135, "client_kill_after_seconds": 5, "client_loop_max_seconds": MAX_COLLECTION_CLIENT_WAIT.as_secs(), "transient_service_collect": true, "working_directory": root },
+            "requested_service_settings": { "slice": "fabrico11y.slice", "TMPDIR": "/data/tmp", "MemoryHigh": "256M", "MemoryMax": "512M", "MemorySwapMax": "0", "CPUQuota": "15%", "IOWeight": 30, "TasksMax": 64, "RuntimeMaxSec": 120, "TimeoutStopSec": 5, "client_timeout_seconds": 135, "client_kill_after_seconds": 5, "client_loop_max_seconds": MAX_COLLECTION_CLIENT_WAIT.as_secs(), "transient_service_collect": true, "working_directory": root },
             "ambient_parent_slice_limits": "not independently inspected; transient service placement in fabrico11y.slice is requested",
             "over_limit_handling": "streams retain at most 1 MiB each; additional bytes are drained and discarded until the 120-second service limit or 135-second client timeout; over_limit never completes",
             "repetitions": repetitions,
             "repeat_metrics": metrics,
-            "unsupported_metrics": ["peak-fds-by-process", "cpu-time-ns", "wakeups", "cgroup-file-cache-bytes", "bytes-written", "scratch-peak-bytes", "observer-overhead"],
+            "observed_metrics": ["cgroup-file-cache-boundary-snapshots", "cgroup-cpu-time-delta-ns", "cgroup-io-stat-write-byte-delta-by-device"],
+            "unsupported_metrics": ["open-fd-snapshots", "wakeups", "scratch-peak-bytes", "observer-overhead"],
             "note": "Runner executable is supplied by caller and its digest is recorded; build/source correspondence is not independently inferred from the binary digest. Failed, refused and unavailable repetition stdout/stderr are retained. Repeat metrics summarize measured completed reports only; warmup is excluded.",
         }),
     )?;
@@ -1049,8 +1173,107 @@ mod collection_tests {
 
     #[test]
     fn accepts_only_one_complete_full_width_report() {
-        let valid = br#"{"passed":true,"harness_lifetime_peak_rss_bytes":{"state":"available","bytes":1},"visible_cgroup_lifetime_peak_bytes":{"state":"available","bytes":1},"workloads":[{"case":"full-width","slots":8,"record_capacity":4096,"producers":4,"rss_before":{"state":"available","bytes":1},"rss_at_full":{"state":"available","bytes":1},"collector_rss_with_slow_clients":{"state":"available","bytes":1},"daemon_lifetime_peak_rss_bytes":{"state":"available","bytes":1} }]}"#;
-        assert!(super::collection_output_complete(valid, &plan()));
+        let bytes = serde_json::json!({"state":"available","bytes":1});
+        let cpu_before = serde_json::json!({"state":"available","value":10});
+        let cpu_after = serde_json::json!({"state":"available","value":20});
+        let report = serde_json::json!({
+            "passed": true,
+            "harness_lifetime_peak_rss_bytes": bytes,
+            "visible_cgroup_lifetime_peak_bytes": bytes,
+            "workloads": [{
+                "case":"full-width", "slots":8, "record_capacity":4096, "producers":4,
+                "rss_before":bytes, "rss_at_full":bytes,
+                "collector_rss_with_slow_clients":bytes, "daemon_lifetime_peak_rss_bytes":bytes,
+                "cgroup_resource_measurements": {
+                    "scope":"this transient collection-resources cgroup and descendants",
+                    "sampling":"validated endpoint identities",
+                    "cgroup_identity":{
+                        "before":{"state":"available","identity":{"path":"/workload-a","device":1,"inode":10}},
+                        "after":{"state":"available","identity":{"path":"/workload-a","device":1,"inode":10}}
+                    },
+                    "cgroup_file_cache_bytes":{"before":bytes,"after":bytes},
+                    "cgroup_cpu_time_ns":{"before":cpu_before,"after":cpu_after,"delta":{"state":"available","value":10}},
+                    "cgroup_io_stat_write_bytes_by_device":{
+                        "before":{"state":"available","devices":{"8:0":10,"8:16":20}},
+                        "after":{"state":"available","devices":{"8:0":12,"8:16":25}},
+                        "delta":{"state":"available","devices":{"8:0":2,"8:16":5}}
+                    }
+                }
+            }]
+        });
+        let valid = serde_json::to_vec(&report).unwrap();
+        assert!(super::collection_output_complete(&valid, &plan()));
+
+        // Optional resource counters keep the workload eligible while their
+        // typed unavailable states and sampling boundaries remain explicit.
+        let mut unavailable = report.clone();
+        unavailable["workloads"][0]["cgroup_resource_measurements"]["cgroup_cpu_time_ns"] = serde_json::json!({"before":{"state":"unavailable"},"after":{"state":"unavailable"},"delta":{"state":"unavailable"}});
+        unavailable["workloads"][0]["cgroup_resource_measurements"]["cgroup_io_stat_write_bytes_by_device"] = serde_json::json!({"before":{"state":"missing"},"after":{"state":"missing"},"delta":{"state":"missing"}});
+        assert!(super::collection_output_complete(
+            &serde_json::to_vec(&unavailable).unwrap(),
+            &plan()
+        ));
+
+        let mut mismatched_devices = report.clone();
+        mismatched_devices["workloads"][0]["cgroup_resource_measurements"]["cgroup_io_stat_write_bytes_by_device"]
+            ["delta"]["devices"] = serde_json::json!({"8:0":2});
+        assert!(!super::collection_output_complete(
+            &serde_json::to_vec(&mismatched_devices).unwrap(),
+            &plan()
+        ));
+
+        let mut moved_cgroup = report.clone();
+        moved_cgroup["workloads"][0]["cgroup_resource_measurements"]["cgroup_identity"]["after"]
+            ["identity"] = serde_json::json!({"path":"/workload-b","device":1,"inode":11});
+        moved_cgroup["workloads"][0]["cgroup_resource_measurements"]["cgroup_cpu_time_ns"]["delta"] =
+            serde_json::json!({"state":"invalid"});
+        moved_cgroup["workloads"][0]["cgroup_resource_measurements"]["cgroup_io_stat_write_bytes_by_device"]
+            ["delta"] = serde_json::json!({"state":"invalid"});
+        assert!(super::collection_output_complete(
+            &serde_json::to_vec(&moved_cgroup).unwrap(),
+            &plan()
+        ));
+        moved_cgroup["workloads"][0]["cgroup_resource_measurements"]["cgroup_cpu_time_ns"]["delta"] =
+            serde_json::json!({"state":"available","value":10});
+        assert!(!super::collection_output_complete(
+            &serde_json::to_vec(&moved_cgroup).unwrap(),
+            &plan()
+        ));
+
+        let mut unavailable_identity = report.clone();
+        unavailable_identity["workloads"][0]["cgroup_resource_measurements"]["cgroup_identity"] =
+            serde_json::json!({"before":{"state":"unavailable"},"after":{"state":"unavailable"}});
+        unavailable_identity["workloads"][0]["cgroup_resource_measurements"]["cgroup_cpu_time_ns"]
+            ["delta"] = serde_json::json!({"state":"unavailable"});
+        unavailable_identity["workloads"][0]["cgroup_resource_measurements"]["cgroup_io_stat_write_bytes_by_device"]
+            ["delta"] = serde_json::json!({"state":"unavailable"});
+        assert!(super::collection_output_complete(
+            &serde_json::to_vec(&unavailable_identity).unwrap(),
+            &plan()
+        ));
+        unavailable_identity["workloads"][0]["cgroup_resource_measurements"]["cgroup_cpu_time_ns"]
+            ["delta"] = serde_json::json!({"state":"available","value":10});
+        assert!(!super::collection_output_complete(
+            &serde_json::to_vec(&unavailable_identity).unwrap(),
+            &plan()
+        ));
+
+        let mut untyped = report.clone();
+        untyped["workloads"][0]["cgroup_resource_measurements"]["cgroup_cpu_time_ns"]["delta"] =
+            serde_json::json!({"state":"unknown"});
+        assert!(!super::collection_output_complete(
+            &serde_json::to_vec(&untyped).unwrap(),
+            &plan()
+        ));
+        let mut missing_metrics = report.clone();
+        missing_metrics["workloads"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("cgroup_resource_measurements");
+        assert!(!super::collection_output_complete(
+            &serde_json::to_vec(&missing_metrics).unwrap(),
+            &plan()
+        ));
         let wrong_case = br#"{"passed":true,"workloads":[{"case":"sequence-width","slots":8,"record_capacity":4096,"producers":4}]}"#;
         let multiple = br#"{"passed":true,"workloads":[{"case":"full-width","slots":8,"record_capacity":4096,"producers":4},{"case":"short-record"}]}"#;
         assert!(!super::collection_output_complete(wrong_case, &plan()));
@@ -1081,7 +1304,21 @@ mod collection_tests {
     fn repeat_summary_uses_only_successful_measured_reports() {
         let directory = test_tmpdir();
         let workload = |value| {
-            serde_json::json!({"passed": true, "workloads": [{"calls": value}]}).to_string()
+            serde_json::json!({
+                "passed": true,
+                "workloads": [{
+                    "calls": value,
+                    "cgroup_resource_measurements": {
+                        "cgroup_cpu_time_ns": {
+                            "delta": {"state":"available", "value":value}
+                        },
+                        "cgroup_io_stat_write_bytes_by_device": {
+                            "delta": {"state":"available", "devices":{"8:0":value,"8:16":value}}
+                        }
+                    }
+                }]
+            })
+            .to_string()
         };
         std::fs::write(directory.path().join("warmup.json"), workload(999)).unwrap();
         std::fs::write(directory.path().join("measured.json"), workload(7)).unwrap();
@@ -1093,6 +1330,14 @@ mod collection_tests {
         ];
         let summary = super::collection_metric_summary(&repetitions, directory.path()).unwrap();
         assert_eq!(summary["workload.calls"]["samples"], serde_json::json!([7]));
+        assert_eq!(
+            summary["workload.cgroup_cpu_time_ns.delta"]["samples"],
+            serde_json::json!([7])
+        );
+        assert_eq!(
+            summary["workload.cgroup_io_stat_write_bytes_by_device.delta.8:0"]["samples"],
+            serde_json::json!([7])
+        );
         assert_eq!(
             summary["workload.calls"]["sample_variance"],
             serde_json::Value::Null
