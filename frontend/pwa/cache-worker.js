@@ -5,7 +5,7 @@ const PREFIX = 'fabric-public-shell-' + SHELL.scopeId + '-';
 const NAME = PREFIX + SHELL.generation;
 const hex = bytes => Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
 function validate() {
-  if (!/^[a-f0-9]{64}$/.test(SHELL.scopeId) || !/^[a-f0-9]{64}$/.test(SHELL.generation) || !/^\/[a-zA-Z0-9/_-]+\/$/.test(SHELL.scopePath) ||
+  if (!/^[a-f0-9]{64}$/.test(SHELL.scopeId) || !/^[a-f0-9]{64}$/.test(SHELL.generation) || !/^[a-f0-9]{64}$/.test(SHELL.token) || !/^\/[a-zA-Z0-9/_-]+\/$/.test(SHELL.scopePath) ||
       !Array.isArray(SHELL.assets) || !SHELL.assets.length || SHELL.assets.length > 16) throw Error('invalid descriptor');
   let total = 0; const names = new Set();
   for (const a of SHELL.assets) {
@@ -35,7 +35,12 @@ async function checked(response, asset) {
 validate();
 self.addEventListener('install', event => event.waitUntil((async () => {
   // Never modify or delete a generation that may serve existing clients.
-  if ((await caches.keys()).includes(NAME)) throw Error('generation already exists');
+  if ((await caches.keys()).includes(NAME)) {
+    // Reuse only a completely verified interrupted installation; do not mutate it.
+    const existing = await caches.open(NAME);
+    for (const asset of SHELL.assets) await checked(await existing.match(new URL(SHELL.scopePath + asset.path, self.location.origin).href), asset);
+    return;
+  }
   const cache = await caches.open(NAME);
   try {
     for (const asset of SHELL.assets) {
@@ -56,13 +61,18 @@ self.addEventListener('activate', event => event.waitUntil((async () => {
   }
 })()));
 self.addEventListener('message', event => {
-  if (event.data === 'fabric-shell-generation' && event.ports.length === 1) event.ports[0].postMessage(SHELL.generation);
+  if (event.ports.length !== 1) return;
+  if (event.data === 'fabric-shell-generation') event.ports[0].postMessage(SHELL.generation);
+  if (event.data === 'fabric-shell-token') event.ports[0].postMessage(SHELL.token);
 });
 self.addEventListener('fetch', event => {
   const url = new URL(event.request.url);
-  if (event.request.method !== 'GET' || url.origin !== self.location.origin || url.search || url.hash) return;
-  const asset = SHELL.assets.find(a => url.pathname === SHELL.scopePath + a.path);
-  if (!asset) return;
+  if (event.request.method !== 'GET' || url.origin !== self.location.origin || !url.pathname.startsWith(SHELL.scopePath)) return;
+  const asset = !url.search && !url.hash && SHELL.assets.find(a => url.pathname === SHELL.scopePath + a.path);
+  if (!asset) {
+    event.respondWith(Promise.resolve(new Response('Unknown shell path.', {status: 404, headers: {'Cache-Control': 'no-store'}})));
+    return;
+  }
   event.respondWith((async () => {
     try {
       const cache = await caches.open(NAME);
