@@ -28,7 +28,7 @@ const ROSTER_PRINCIPAL: &str = "@owner-provision";
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS issuer_activation (
     singleton INTEGER PRIMARY KEY CHECK (singleton=1),
-    schema_version INTEGER NOT NULL CHECK (schema_version=4),
+    schema_version INTEGER NOT NULL CHECK (schema_version=5),
     epoch INTEGER NOT NULL CHECK (epoch>0),
     policy BLOB NOT NULL CHECK (length(policy)=32),
     reserve_bytes INTEGER NOT NULL CHECK (reserve_bytes>0),
@@ -54,6 +54,8 @@ CREATE TABLE IF NOT EXISTS issuer_principal (
     active INTEGER NOT NULL CHECK (active IN (0,1)),
     can_submit INTEGER NOT NULL CHECK (can_submit IN (0,1)),
     can_freeze INTEGER NOT NULL CHECK (can_freeze IN (0,1)),
+    can_seal_review INTEGER NOT NULL CHECK (can_seal_review IN (0,1)),
+    can_accept_review INTEGER NOT NULL CHECK (can_accept_review IN (0,1)),
     can_disclose INTEGER NOT NULL CHECK (can_disclose IN (0,1)),
     review_actor BLOB CHECK (review_actor IS NULL OR length(review_actor)=32),
     review_team BLOB CHECK (review_team IS NULL OR length(review_team)=32),
@@ -64,12 +66,12 @@ CREATE TABLE IF NOT EXISTS issuer_record (
     epoch INTEGER NOT NULL,
     scope TEXT NOT NULL,
     ordinal INTEGER NOT NULL CHECK (ordinal>0),
-    kind INTEGER NOT NULL CHECK (kind IN (1,2,3,4,5,6)),
+    kind INTEGER NOT NULL CHECK (kind IN (1,2,3,4,5,6,7,8)),
     principal TEXT NOT NULL,
     command_id TEXT NOT NULL,
     request_sha256 BLOB NOT NULL CHECK (length(request_sha256)=32),
     record_sha256 BLOB NOT NULL CHECK (length(record_sha256)=32),
-    object_id TEXT CHECK ((kind IN (1,4,5,6)) = (object_id IS NOT NULL)),
+    object_id TEXT CHECK ((kind IN (1,4,5,6,7,8)) = (object_id IS NOT NULL)),
     body BLOB NOT NULL,
     receipt TEXT NOT NULL,
     PRIMARY KEY(epoch, scope, ordinal),
@@ -83,7 +85,9 @@ ON issuer_record(epoch,scope,object_id) WHERE kind=4;
 CREATE UNIQUE INDEX IF NOT EXISTS issuer_record_snapshot_reports
 ON issuer_record(epoch,scope,object_id) WHERE kind=5;
 CREATE UNIQUE INDEX IF NOT EXISTS issuer_record_review_contributions
-ON issuer_record(epoch,scope,object_id) WHERE kind=6;";
+ON issuer_record(epoch,scope,object_id) WHERE kind=6;
+CREATE INDEX IF NOT EXISTS issuer_record_review_decisions
+ON issuer_record(epoch,scope,kind,object_id,ordinal) WHERE kind IN (6,7,8);";
 
 #[derive(PartialEq, Eq)]
 struct Activation {
@@ -110,7 +114,7 @@ fn prepare_issuer_schema(tx: &Transaction<'_>) -> Result<(), String> {
             )
             .optional()
             .map_err(|_| "issuer schema requires reviewed migration")?;
-        if version != Some(4) {
+        if version != Some(5) {
             return Err("issuer schema requires reviewed migration".into());
         }
         return Ok(());
@@ -474,7 +478,7 @@ impl Ledger {
             Some(_) => {}
             None => {
                 tx.execute(
-                    "INSERT INTO issuer_activation VALUES (1,4,?1,?2,?3,?4)",
+                    "INSERT INTO issuer_activation VALUES (1,5,?1,?2,?3,?4)",
                     params![
                         requested.epoch,
                         requested.policy,
@@ -754,6 +758,8 @@ struct StoredPrincipal {
     submit: bool,
     disclose: bool,
     freeze: bool,
+    seal_review: bool,
+    accept_review: bool,
     review_actor: Option<Vec<u8>>,
     review_team: Option<Vec<u8>>,
 }
@@ -769,7 +775,7 @@ fn provision_principal(
     }
     let old: Option<StoredPrincipal> = tx
         .query_row(
-            "SELECT scope,generation,credential_sha256,active,can_submit,can_disclose,can_freeze,review_actor,review_team
+        "SELECT scope,generation,credential_sha256,active,can_submit,can_disclose,can_freeze,can_seal_review,can_accept_review,review_actor,review_team
          FROM issuer_principal WHERE epoch=?1 AND principal=?2",
             params![epoch, b.principal],
             |r| {
@@ -781,8 +787,10 @@ fn provision_principal(
                     submit: r.get(4)?,
                     disclose: r.get(5)?,
                     freeze: r.get(6)?,
-                    review_actor: r.get(7)?,
-                    review_team: r.get(8)?,
+                    seal_review: r.get(7)?,
+                    accept_review: r.get(8)?,
+                    review_actor: r.get(9)?,
+                    review_team: r.get(10)?,
                 })
             },
         )
@@ -796,6 +804,8 @@ fn provision_principal(
         submit,
         disclose,
         freeze,
+        seal_review,
+        accept_review,
         review_actor,
         review_team,
     }) = old
@@ -809,6 +819,8 @@ fn provision_principal(
                 || submit != principal.can_submit_corpus
                 || disclose != principal.disclose_receipts
                 || freeze != principal.can_freeze_snapshot
+                || seal_review != principal.can_seal_review
+                || accept_review != principal.can_accept_review
                 || review_actor.as_deref()
                     != principal.review_author.as_ref().map(|a| a.actor.as_slice())
                 || review_team.as_deref()
@@ -823,10 +835,11 @@ fn provision_principal(
         }
     }
     tx.execute(
-        "INSERT INTO issuer_principal VALUES (?1,?2,?3,?4,?5,1,?6,?7,?8,?9,?10)
+        "INSERT INTO issuer_principal VALUES (?1,?2,?3,?4,?5,1,?6,?7,?8,?9,?10,?11,?12)
          ON CONFLICT(epoch,principal) DO UPDATE SET generation=excluded.generation,
          credential_sha256=excluded.credential_sha256,active=1,
-         can_submit=excluded.can_submit,can_freeze=excluded.can_freeze,can_disclose=excluded.can_disclose,
+         can_submit=excluded.can_submit,can_freeze=excluded.can_freeze,can_seal_review=excluded.can_seal_review,
+         can_accept_review=excluded.can_accept_review,can_disclose=excluded.can_disclose,
          review_actor=excluded.review_actor,review_team=excluded.review_team",
         params![
             epoch,
@@ -836,6 +849,8 @@ fn provision_principal(
             principal.credential_sha256.as_slice(),
             principal.can_submit_corpus,
             principal.can_freeze_snapshot,
+            principal.can_seal_review,
+            principal.can_accept_review,
             principal.disclose_receipts,
             principal.review_author.as_ref().map(|a| a.actor.as_slice()),
             principal.review_author.as_ref().map(|a| a.team.as_slice())
@@ -847,7 +862,7 @@ fn provision_principal(
 
 fn current_grant(tx: &Transaction<'_>, peer: &Binding) -> Result<Option<Grant>, String> {
     tx.query_row(
-        "SELECT p.scope,p.generation,p.active,p.can_submit,p.can_disclose,m.value,p.can_freeze,p.review_actor IS NOT NULL
+        "SELECT p.scope,p.generation,p.active,p.can_submit,p.can_disclose,m.value,p.can_freeze,p.review_actor IS NOT NULL,p.can_seal_review,p.can_accept_review
          FROM issuer_principal AS p JOIN meta AS m ON m.key='authority'
          WHERE p.epoch=?1 AND p.principal=?2 AND p.active=1 AND p.scope=?3 AND p.generation=?4",
         params![
@@ -870,6 +885,8 @@ fn current_grant(tx: &Transaction<'_>, peer: &Binding) -> Result<Option<Grant>, 
                 disclose_receipts: r.get(4)?,
                 freeze_snapshot: r.get(6)?,
                 write_review: r.get(7)?,
+                seal_review: r.get(8)?,
+                accept_review: r.get(9)?,
             })
         },
     )
@@ -1001,6 +1018,12 @@ fn validate_record(
         }
         RecordKind::ReviewContribution => {
             review::validate(tx, peer, active, request, source).map(Some)
+        }
+        RecordKind::ReviewSeal => {
+            review::validate_seal(tx, peer, active, request, source).map(Some)
+        }
+        RecordKind::ProposalAcceptance => {
+            review::validate_acceptance(tx, peer, active, request, source).map(Some)
         }
         RecordKind::Revision => {
             let revision = decode_revision(bytes).map_err(|_| "invalid issuer revision")?;

@@ -2320,6 +2320,8 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
                     credential_file: credential.clone(),
                     can_submit_corpus: true,
                     can_freeze_snapshot: false,
+                    can_seal_review: false,
+                    can_accept_review: false,
                     review_author: None,
                     disclose_receipts: true,
                 }],
@@ -2335,6 +2337,8 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
                     credential_file: roster_credential.clone(),
                     can_submit_corpus: false,
                     can_freeze_snapshot: false,
+                    can_seal_review: false,
+                    can_accept_review: false,
                     review_author: None,
                     disclose_receipts: true,
                 }],
@@ -2715,6 +2719,7 @@ fn issued_frozen_snapshot_preserves_eight_case_cutoffs_after_reopen() {
             FrozenSnapshotBinding, KnownSource, ReadRecord, RecordKind, Request as Issue,
             RetainedSource, SnapshotParent,
         },
+        issuer_review::{self, IssuedRef, ProposalAcceptance, ReviewContribution, ReviewSeal},
         snapshot::UnknownReason,
     };
     use sha2::{Digest, Sha256};
@@ -2741,6 +2746,8 @@ fn issued_frozen_snapshot_preserves_eight_case_cutoffs_after_reopen() {
             credential_file: path,
             can_submit_corpus: corpus,
             can_freeze_snapshot: freeze,
+            can_seal_review: freeze,
+            can_accept_review: review_author.is_some(),
             review_author,
             disclose_receipts: true,
         }
@@ -2764,7 +2771,7 @@ fn issued_frozen_snapshot_preserves_eight_case_cutoffs_after_reopen() {
             name: roster.scope.clone(),
             allowed_origin: roster.origin.clone(),
             max_bytes: 1 << 17,
-            max_rows: 8,
+            max_rows: 16,
             principals: vec![
                 grant("freezer", FREEZE, false, true, None),
                 grant("submitter", CORPUS, true, false, None),
@@ -3032,6 +3039,27 @@ fn issued_frozen_snapshot_preserves_eight_case_cutoffs_after_reopen() {
     assert_eq!(supplement.payload().cases.len(), 8);
     assert_eq!(initial_binding.known_sources.len(), 4);
     assert_eq!(supplement_binding.known_sources.len(), 7);
+    let snapshot = IssuedRef::from(&updated);
+    let review_record =
+        |id: u64, kind: RecordKind, marker: &str, canonical_record: Vec<u8>, frontier: u64| {
+            let source = publish_fields(
+                id,
+                serde_json::Map::from_iter([(
+                    marker.into(),
+                    String::from_utf8(canonical_record.clone()).unwrap().into(),
+                )]),
+            );
+            Issue {
+                kind,
+                receiver: authority.clone(),
+                scope: roster.scope.clone(),
+                restore_epoch: 1,
+                command_id: format!("review-{id}"),
+                expected_frontier: frontier,
+                canonical_record,
+                source,
+            }
+        };
     let review_command = |id: u64,
                           name: &str,
                           actor: u8,
@@ -3051,25 +3079,17 @@ fn issued_frozen_snapshot_preserves_eight_case_cutoffs_after_reopen() {
             kind,
             parents,
         };
-        let canonical_record = encode_contribution(&contribution).unwrap();
-        let text: String = canonical_record
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        let source = publish_fields(
+        review_record(
             id,
-            serde_json::Map::from_iter([("fabrico11y.review_contribution.v1".into(), text.into())]),
-        );
-        Issue {
-            kind: RecordKind::ReviewContribution,
-            receiver: authority.clone(),
-            scope: roster.scope.clone(),
-            restore_epoch: 1,
-            command_id: format!("review-{id}"),
-            expected_frontier: frontier,
-            canonical_record,
-            source,
-        }
+            RecordKind::ReviewContribution,
+            "fabrico11y.review_contribution.v2",
+            issuer_review::encode(&ReviewContribution {
+                snapshot: snapshot.clone(),
+                contribution: encode_contribution(&contribution).unwrap(),
+            })
+            .unwrap(),
+            frontier,
+        )
     };
     let a = review_command(
         10,
@@ -3128,8 +3148,12 @@ fn issued_frozen_snapshot_preserves_eight_case_cutoffs_after_reopen() {
         (a, ALPHA_REVIEW)
     };
     retry.expected_frontier = 4;
-    assert!(matches!(submit(&address, retry_token, &retry),
-        Response::EvidenceRecordIssued { receipt } if receipt.ordinal == 5));
+    let Response::EvidenceRecordIssued { receipt: alternate } =
+        submit(&address, retry_token, &retry)
+    else {
+        panic!("stale contributor could not retry at the new frontier");
+    };
+    assert_eq!(alternate.ordinal, 5);
 
     let dissent_kind = Kind::Custom {
         namespace: "fabric.review.v1".into(),
@@ -3151,6 +3175,156 @@ fn issued_frozen_snapshot_preserves_eight_case_cutoffs_after_reopen() {
         panic!("failed to retain attributed objection");
     };
     assert_eq!(dissent_receipt.ordinal, 6);
+    let dissent_ref = IssuedRef::from(&dissent_receipt);
+    let primary_ref = IssuedRef::from(&winner);
+    let alternate_ref = IssuedRef::from(&alternate);
+    let mut seal = ReviewSeal {
+        snapshot: snapshot.clone(),
+        previous: None,
+        sequence: 0,
+        inputs: vec![
+            primary_ref.clone(),
+            alternate_ref.clone(),
+            dissent_ref.clone(),
+        ],
+        objections: vec![],
+    };
+    let seal_command = |id, seal: &ReviewSeal, frontier| {
+        review_record(
+            id,
+            RecordKind::ReviewSeal,
+            "fabrico11y.review_seal.v1",
+            issuer_review::encode(seal).unwrap(),
+            frontier,
+        )
+    };
+    let missing_objection = seal_command(13, &seal, 6);
+    assert!(
+        matches!(submit(&address, FREEZE, &missing_objection), Response::Error { error }
+        if error == "review seal does not retain the issued inputs and objections")
+    );
+    seal.objections.push(dissent_ref.clone());
+    let first_seal = seal_command(14, &seal, 6);
+    assert!(
+        matches!(submit(&address, ALPHA_REVIEW, &first_seal), Response::Error { error }
+        if error == "issuer request denied")
+    );
+    let Response::EvidenceRecordIssued {
+        receipt: first_seal_receipt,
+    } = submit(&address, FREEZE, &first_seal)
+    else {
+        panic!("failed to seal the opposing proposals and objection");
+    };
+    assert_eq!(first_seal_receipt.ordinal, 7);
+    let first_seal_ref = IssuedRef::from(&first_seal_receipt);
+    let acceptance_command = |id, decision: &ProposalAcceptance, frontier| {
+        review_record(
+            id,
+            RecordKind::ProposalAcceptance,
+            "fabrico11y.proposal_acceptance.v1",
+            issuer_review::encode(decision).unwrap(),
+            frontier,
+        )
+    };
+    let mut decision = ProposalAcceptance {
+        snapshot: snapshot.clone(),
+        previous: None,
+        seal: first_seal_ref.clone(),
+        proposal: dissent_ref,
+    };
+    let not_a_proposal = acceptance_command(15, &decision, 7);
+    assert!(
+        matches!(submit(&address, ALPHA_REVIEW, &not_a_proposal), Response::Error { error }
+        if error == "acceptance does not select a sealed proposal head")
+    );
+    let (alpha_proposal, beta_proposal) = if alpha_won {
+        (primary_ref, alternate_ref)
+    } else {
+        (alternate_ref, primary_ref)
+    };
+    decision.proposal = alpha_proposal;
+    let accept_alpha = acceptance_command(16, &decision, 7);
+    decision.proposal = beta_proposal;
+    let accept_beta = acceptance_command(17, &decision, 7);
+    assert!(
+        matches!(submit(&address, FREEZE, &accept_alpha), Response::Error { error }
+        if error == "issuer request denied")
+    );
+    let race = Barrier::new(3);
+    let (original_decision_receipt, original_command, original_token) = thread::scope(|scope| {
+        let alpha = scope.spawn(|| {
+            race.wait();
+            drop_reply(
+                &address,
+                ALPHA_REVIEW,
+                &Request::IssueEvidenceRecord {
+                    request: accept_alpha.clone(),
+                },
+            )
+        });
+        let beta = scope.spawn(|| {
+            race.wait();
+            drop_reply(
+                &address,
+                BETA_REVIEW,
+                &Request::IssueEvidenceRecord {
+                    request: accept_beta.clone(),
+                },
+            )
+        });
+        race.wait();
+        match (alpha.join().unwrap(), beta.join().unwrap()) {
+            (Response::EvidenceRecordIssued { receipt }, Response::Error { error })
+                if error == "stale issuer frontier" =>
+            {
+                (receipt, &accept_alpha, ALPHA_REVIEW)
+            }
+            (Response::Error { error }, Response::EvidenceRecordIssued { receipt })
+                if error == "stale issuer frontier" =>
+            {
+                (receipt, &accept_beta, BETA_REVIEW)
+            }
+            result => panic!("unexpected accepted-decision race: {result:?}"),
+        }
+    });
+    assert_eq!(original_decision_receipt.ordinal, 8);
+    let addition = review_command(
+        18,
+        "alpha-review",
+        21,
+        41,
+        Kind::Proposal,
+        BTreeSet::from([ContributionId([10; 32]), ContributionId([11; 32])]),
+        8,
+    );
+    let Response::EvidenceRecordIssued {
+        receipt: new_proposal,
+    } = submit(&address, ALPHA_REVIEW, &addition)
+    else {
+        panic!("failed to issue the next proposal after the lost reply");
+    };
+    assert_eq!(new_proposal.ordinal, 9);
+    seal.previous = Some(first_seal_ref);
+    seal.sequence = 1;
+    seal.inputs.push(IssuedRef::from(&new_proposal));
+    let reopened = seal_command(19, &seal, 9);
+    let Response::EvidenceRecordIssued {
+        receipt: reopened_receipt,
+    } = submit(&address, FREEZE, &reopened)
+    else {
+        panic!("failed to reopen review with the retained objection");
+    };
+    assert_eq!(reopened_receipt.ordinal, 10);
+    decision.previous = Some(IssuedRef::from(&original_decision_receipt));
+    decision.seal = IssuedRef::from(&reopened_receipt);
+    decision.proposal = IssuedRef::from(&new_proposal);
+    let accepted_later = acceptance_command(20, &decision, 10);
+    let Response::EvidenceRecordIssued { receipt: latest } =
+        submit(&address, ALPHA_REVIEW, &accepted_later)
+    else {
+        panic!("failed to accept at the reopened boundary");
+    };
+    assert_eq!(latest.ordinal, 11);
     let read_dissent = Request::ReadIssuedEvidenceRecord {
         request: ReadRecord {
             kind: RecordKind::ReviewContribution,
@@ -3198,13 +3372,71 @@ fn issued_frozen_snapshot_preserves_eight_case_cutoffs_after_reopen() {
     };
     assert_eq!(readback.receipt, dissent_receipt);
     assert_eq!(readback.canonical_record, dissent.canonical_record);
-    let restored = decode_contribution(&readback.canonical_record).unwrap();
+    let binding: ReviewContribution = issuer_review::decode(&readback.canonical_record).unwrap();
+    assert_eq!(binding.snapshot, snapshot);
+    let restored = decode_contribution(&binding.contribution).unwrap();
     assert_eq!(restored.kind, dissent_kind);
     assert_eq!(restored.team, Some(TeamId([42; 32])));
     assert_eq!(
         restored.parents,
         BTreeSet::from([ContributionId([10; 32]), ContributionId([11; 32])])
     );
+    assert!(matches!(submit(&address, original_token, original_command),
+        Response::EvidenceRecordIssued { receipt } if receipt == original_decision_receipt));
+    let read_review =
+        |receipt: &fabric_evidence::issuer::Receipt| Request::ReadIssuedEvidenceRecord {
+            request: ReadRecord {
+                kind: receipt.kind,
+                ordinal: receipt.ordinal,
+                receiver: authority.clone(),
+                scope: roster.scope.clone(),
+                restore_epoch: 1,
+                record_sha256: receipt.record_sha256,
+            },
+        };
+    for (receipt, expected) in [
+        (&first_seal_receipt, &first_seal),
+        (&reopened_receipt, &reopened),
+        (&original_decision_receipt, original_command),
+        (&latest, &accepted_later),
+    ] {
+        let Response::IssuedEvidenceRecord { readback } =
+            exchange(&address, BETA_REVIEW, &read_review(receipt))
+        else {
+            panic!("authorized peer could not recover an issued review record");
+        };
+        assert_eq!(&readback.receipt, receipt);
+        assert_eq!(readback.canonical_record, expected.canonical_record);
+    }
     stop.store(true, Ordering::Release);
     worker.join().unwrap();
+}
+
+fn drop_reply(address: &str, credential: &str, request: &Request) -> Response {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_address = listener.local_addr().unwrap().to_string();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    thread::scope(|scope| {
+        let proxy = scope.spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            let mut server = TcpStream::connect(address).unwrap();
+            for forward in [true, false, true, true] {
+                let bytes = canonical::read_frame(
+                    if forward { &mut client } else { &mut server },
+                    deadline,
+                )
+                .unwrap();
+                canonical::write_frame(
+                    if forward { &mut server } else { &mut client },
+                    &bytes,
+                    deadline,
+                )
+                .unwrap();
+            }
+            let response = canonical::read_frame(&mut server, deadline).unwrap();
+            serde_json::from_slice(&response).unwrap()
+        });
+        assert!(canonical::exchange(&proxy_address, credential, request, deadline).is_err());
+        proxy.join().unwrap()
+    })
 }

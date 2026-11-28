@@ -25,6 +25,8 @@ pub struct IssuerPrincipal {
     pub credential_file: PathBuf,
     pub can_submit_corpus: bool,
     pub can_freeze_snapshot: bool,
+    pub can_seal_review: bool,
+    pub can_accept_review: bool,
     pub review_author: Option<IssuerReviewAuthor>,
     pub disclose_receipts: bool,
 }
@@ -34,6 +36,8 @@ pub(crate) struct ProvisionedPrincipal {
     pub credential_sha256: [u8; 32],
     pub can_submit_corpus: bool,
     pub can_freeze_snapshot: bool,
+    pub can_seal_review: bool,
+    pub can_accept_review: bool,
     pub review_author: Option<IssuerReviewAuthor>,
     pub disclose_receipts: bool,
 }

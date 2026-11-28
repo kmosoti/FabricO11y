@@ -511,6 +511,8 @@ impl Server {
                         credential_sha256: Sha256::digest(token.as_bytes()).into(),
                         can_submit_corpus: principal.can_submit_corpus,
                         can_freeze_snapshot: principal.can_freeze_snapshot,
+                        can_seal_review: principal.can_seal_review,
+                        can_accept_review: principal.can_accept_review,
                         review_author: principal.review_author,
                         disclose_receipts: principal.disclose_receipts,
                     });
