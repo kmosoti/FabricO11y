@@ -83,6 +83,7 @@ fn main() {
         let producers = workload.producers;
         let case = workload.case;
         let root = xtask::evidence::non_tmp_tempdir().unwrap();
+        let cgroup_before = memory_peak::resource_snapshot();
         let mut cfg = config(root.path());
         cfg.client_timeout_ms = 1000;
         let before = rss_bytes();
@@ -254,6 +255,8 @@ fn main() {
         if case == "full-width" {
             assert_eq!(payload_bytes, slots * width);
         }
+        let cgroup_after = memory_peak::resource_snapshot();
+        let cgroup_metrics = memory_peak::resource_pair(cgroup_before, cgroup_after);
         timing.sort();
         let admitted_timing: Vec<_> = timing
             .iter()
@@ -271,6 +274,7 @@ fn main() {
             "calls":timing.len(),"contended":contended,"collector_queue_bytes_with_slow_clients":collector.queue_bytes,
             "collector_rss_with_slow_clients":collector.process_resident_bytes,
             "daemon_lifetime_peak_rss_bytes":daemon_peak_rss,
+            "cgroup_resource_measurements":cgroup_metrics,
             "storage_bytes":store.disk_bytes().unwrap()}));
     }
     let harness_peak_rss = memory_peak::process_rss(std::process::id());
@@ -280,7 +284,7 @@ fn main() {
         serde_json::json!({"passed":true,"workloads":reports,
         "harness_lifetime_peak_rss_bytes":harness_peak_rss,
         "visible_cgroup_lifetime_peak_bytes":cgroup_peak,
-        "scope":"One run per configuration; SDK calls include input drop but exclude input construction; all admission outcomes included. RSS snapshots include harness and allocator, not a hard bound or isolated delta. Daemon peaks are per-child lifetime, sampled before stop. Harness peak is process-lifetime. Cgroup memory.peak is read from normalized self membership only after validating a cgroup2 mount rooted at / on /sys/fs/cgroup and confirming this PID in cgroup.procs before and after; it is cumulative for that cgroup and descendants since creation, not per workload or reset. Proc RSS accounting can be approximate. Warm cache uncontrolled; no latency optimality claim."})
+        "scope":"One run per configuration; SDK calls include input drop but exclude input construction; all admission outcomes included. RSS snapshots include harness and allocator, not a hard bound or isolated delta. Daemon peaks are per-child lifetime, sampled before stop. Harness peak is process-lifetime. Cgroup memory.peak is read from normalized self membership only after validating a cgroup2 mount rooted at / on /sys/fs/cgroup and confirming this PID in cgroup.procs before and after; it is cumulative for that cgroup and descendants since creation, not per workload or reset. Cgroup memory.stat file cache, cpu.stat usage and io.stat writes are sampled before and after each workload; counter deltas are emitted only when the validated endpoint path, device and inode match. Endpoint validation does not detect migration between samples. CPU/I/O deltas are cgroup counters at microsecond/per-device byte resolution, and file cache is boundary-current data rather than a peak. No observer thread or wakeup proxy is used. Proc RSS accounting can be approximate. Warm cache uncontrolled; no latency optimality claim."})
     );
 }
 
@@ -321,8 +325,10 @@ mod selector_tests {
 mod memory_peak {
     use serde::Serialize;
     use std::{
+        collections::BTreeMap,
         fs::File,
         io::{self, Read},
+        os::unix::fs::MetadataExt,
         path::{Path, PathBuf},
     };
 
@@ -334,14 +340,78 @@ mod memory_peak {
     const CGROUP_PROCS_MAX: u64 = 1024 * 1024;
     const CGROUP_PROCS_MAX_ENTRIES: usize = 65_536;
     const CGROUP_COMPONENT_MAX: usize = 255;
+    const IO_STAT_MAX: u64 = 128 * 1024;
 
-    #[derive(Debug, PartialEq, Eq, Serialize)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
     #[serde(tag = "state", content = "bytes", rename_all = "snake_case")]
     pub(super) enum Reading {
         Available(u64),
         Missing,
         Invalid,
         Unavailable,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+    #[serde(tag = "state", content = "value", rename_all = "snake_case")]
+    pub(super) enum MetricReading {
+        Available(u64),
+        Missing,
+        Invalid,
+        Unavailable,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+    #[serde(tag = "state", content = "devices", rename_all = "snake_case")]
+    pub(super) enum DeviceCounters {
+        Available(BTreeMap<String, u64>),
+        Missing,
+        Invalid,
+        Unavailable,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+    #[serde(tag = "state", content = "identity", rename_all = "snake_case")]
+    pub(super) enum IdentityReading {
+        Available(CgroupIdentity),
+        Unavailable,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+    pub(super) struct CgroupIdentity {
+        path: String,
+        device: u64,
+        inode: u64,
+    }
+
+    #[derive(Clone, Copy, Debug, Serialize)]
+    pub(super) struct CounterPair<T> {
+        before: T,
+        after: T,
+        delta: T,
+    }
+
+    #[derive(Clone, Copy, Debug, Serialize)]
+    pub(super) struct SnapshotPair<T> {
+        before: T,
+        after: T,
+    }
+
+    #[derive(Clone, Debug, Serialize)]
+    pub(super) struct ResourceSnapshot {
+        cgroup_identity: IdentityReading,
+        file_cache_bytes: Reading,
+        cpu_time_ns: MetricReading,
+        io_write_bytes_by_device: DeviceCounters,
+    }
+
+    #[derive(Clone, Debug, Serialize)]
+    pub(super) struct ResourceMeasurements {
+        scope: &'static str,
+        sampling: &'static str,
+        cgroup_identity: SnapshotPair<IdentityReading>,
+        cgroup_file_cache_bytes: SnapshotPair<Reading>,
+        cgroup_cpu_time_ns: CounterPair<MetricReading>,
+        cgroup_io_stat_write_bytes_by_device: CounterPair<DeviceCounters>,
     }
 
     fn read_bounded(path: &Path, limit: u64) -> Result<String, Reading> {
@@ -360,6 +430,279 @@ mod memory_peak {
             return Err(Reading::Invalid);
         }
         String::from_utf8(bytes).map_err(|_| Reading::Invalid)
+    }
+
+    fn keyed_counters(text: &str, max_entries: usize) -> Result<BTreeMap<String, u64>, Reading> {
+        if !text.is_empty() && !text.ends_with('\n') {
+            return Err(Reading::Invalid);
+        }
+        let mut result = BTreeMap::new();
+        for (index, line) in text.lines().enumerate() {
+            if index >= max_entries {
+                return Err(Reading::Invalid);
+            }
+            let fields: Vec<_> = line.split_whitespace().collect();
+            if fields.len() != 2
+                || fields[0].is_empty()
+                || !fields[0]
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+            {
+                return Err(Reading::Invalid);
+            }
+            let value = fields[1].parse::<u64>().map_err(|_| Reading::Invalid)?;
+            if result.insert(fields[0].to_owned(), value).is_some() {
+                return Err(Reading::Invalid);
+            }
+        }
+        if result.is_empty() {
+            return Err(Reading::Missing);
+        }
+        Ok(result)
+    }
+
+    fn memory_file_cache(text: &str) -> Reading {
+        match keyed_counters(text, 256) {
+            Ok(values) => values
+                .get("file")
+                .copied()
+                .map_or(Reading::Missing, Reading::Available),
+            Err(error) => error,
+        }
+    }
+
+    fn cpu_usage_ns(text: &str) -> MetricReading {
+        match keyed_counters(text, 64) {
+            Ok(values) => match values.get("usage_usec") {
+                Some(usec) => usec
+                    .checked_mul(1000)
+                    .map_or(MetricReading::Invalid, MetricReading::Available),
+                None => MetricReading::Missing,
+            },
+            Err(error) => error.into(),
+        }
+    }
+
+    fn io_write_bytes_by_device(text: &str) -> DeviceCounters {
+        if !text.is_empty() && !text.ends_with('\n') {
+            return DeviceCounters::Invalid;
+        }
+        let mut devices = BTreeMap::<String, u64>::new();
+        for (index, line) in text.lines().enumerate() {
+            if index >= 1024 {
+                return DeviceCounters::Invalid;
+            }
+            let mut fields = line.split_whitespace();
+            let Some(device) = fields.next() else {
+                return DeviceCounters::Invalid;
+            };
+            let mut parts = device.split(':');
+            let valid_device =
+                parts.next().is_some_and(|part| {
+                    !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
+                }) && parts.next().is_some_and(|part| {
+                    !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
+                }) && parts.next().is_none();
+            if !valid_device {
+                return DeviceCounters::Invalid;
+            }
+            let mut writes = None;
+            let mut keys = std::collections::BTreeSet::new();
+            for field in fields {
+                let Some((key, value)) = field.split_once('=') else {
+                    return DeviceCounters::Invalid;
+                };
+                if key.is_empty()
+                    || !key
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+                    || !keys.insert(key)
+                {
+                    return DeviceCounters::Invalid;
+                }
+                let value = match value.parse::<u64>() {
+                    Ok(value) => value,
+                    Err(_) => return DeviceCounters::Invalid,
+                };
+                if key == "wbytes" {
+                    if writes.replace(value).is_some() {
+                        return DeviceCounters::Invalid;
+                    }
+                }
+            }
+            let Some(writes) = writes else {
+                return DeviceCounters::Missing;
+            };
+            if devices.insert(device.to_owned(), writes).is_some() {
+                return DeviceCounters::Invalid;
+            }
+        }
+        if devices.is_empty() {
+            return DeviceCounters::Missing;
+        }
+        DeviceCounters::Available(devices)
+    }
+
+    impl From<Reading> for MetricReading {
+        fn from(reading: Reading) -> Self {
+            match reading {
+                Reading::Available(value) => Self::Available(value),
+                Reading::Missing => Self::Missing,
+                Reading::Invalid => Self::Invalid,
+                Reading::Unavailable => Self::Unavailable,
+            }
+        }
+    }
+
+    impl From<Reading> for DeviceCounters {
+        fn from(reading: Reading) -> Self {
+            match reading {
+                Reading::Available(_) => Self::Invalid,
+                Reading::Missing => Self::Missing,
+                Reading::Invalid => Self::Invalid,
+                Reading::Unavailable => Self::Unavailable,
+            }
+        }
+    }
+
+    fn read_metric_file(path: &Path, limit: u64, parse: fn(&str) -> Reading) -> Reading {
+        match read_cgroup_bounded(path, limit) {
+            Ok(text) => parse(&text),
+            Err(error) => error,
+        }
+    }
+
+    fn read_cpu_file(path: &Path) -> MetricReading {
+        match read_cgroup_bounded(path, STATUS_MAX) {
+            Ok(text) => cpu_usage_ns(&text),
+            Err(error) => error.into(),
+        }
+    }
+
+    fn read_device_counters(path: &Path, limit: u64) -> DeviceCounters {
+        match read_cgroup_bounded(path, limit) {
+            Ok(text) => io_write_bytes_by_device(&text),
+            Err(error) => error.into(),
+        }
+    }
+
+    fn device_counter_delta(before: &DeviceCounters, after: &DeviceCounters) -> DeviceCounters {
+        match (before, after) {
+            (DeviceCounters::Available(before), DeviceCounters::Available(after)) => {
+                if before.keys().ne(after.keys()) {
+                    return DeviceCounters::Invalid;
+                }
+                let Some(deltas) = before
+                    .iter()
+                    .map(|(device, value)| {
+                        after
+                            .get(device)
+                            .and_then(|after| after.checked_sub(*value))
+                            .map(|delta| (device.clone(), delta))
+                    })
+                    .collect::<Option<BTreeMap<_, _>>>()
+                else {
+                    return DeviceCounters::Invalid;
+                };
+                DeviceCounters::Available(deltas)
+            }
+            (DeviceCounters::Invalid, _) | (_, DeviceCounters::Invalid) => DeviceCounters::Invalid,
+            (DeviceCounters::Unavailable, _) | (_, DeviceCounters::Unavailable) => {
+                DeviceCounters::Unavailable
+            }
+            (DeviceCounters::Missing, _) | (_, DeviceCounters::Missing) => DeviceCounters::Missing,
+        }
+    }
+
+    fn metric_delta(before: MetricReading, after: MetricReading) -> MetricReading {
+        match (before, after) {
+            (MetricReading::Available(before), MetricReading::Available(after)) => after
+                .checked_sub(before)
+                .map_or(MetricReading::Invalid, MetricReading::Available),
+            (MetricReading::Invalid, _) | (_, MetricReading::Invalid) => MetricReading::Invalid,
+            (MetricReading::Unavailable, _) | (_, MetricReading::Unavailable) => {
+                MetricReading::Unavailable
+            }
+            (MetricReading::Missing, _) | (_, MetricReading::Missing) => MetricReading::Missing,
+        }
+    }
+
+    fn metric_delta_for_cgroup(
+        before_identity: &IdentityReading,
+        after_identity: &IdentityReading,
+        before: MetricReading,
+        after: MetricReading,
+    ) -> MetricReading {
+        match (before_identity, after_identity) {
+            (IdentityReading::Available(before_id), IdentityReading::Available(after_id))
+                if before_id == after_id =>
+            {
+                metric_delta(before, after)
+            }
+            (IdentityReading::Available(_), IdentityReading::Available(_)) => {
+                MetricReading::Invalid
+            }
+            _ => MetricReading::Unavailable,
+        }
+    }
+
+    fn device_counter_delta_for_cgroup(
+        before_identity: &IdentityReading,
+        after_identity: &IdentityReading,
+        before: &DeviceCounters,
+        after: &DeviceCounters,
+    ) -> DeviceCounters {
+        match (before_identity, after_identity) {
+            (IdentityReading::Available(before_id), IdentityReading::Available(after_id))
+                if before_id == after_id =>
+            {
+                device_counter_delta(before, after)
+            }
+            (IdentityReading::Available(_), IdentityReading::Available(_)) => {
+                DeviceCounters::Invalid
+            }
+            _ => DeviceCounters::Unavailable,
+        }
+    }
+
+    fn resource_measurements(
+        before: ResourceSnapshot,
+        after: ResourceSnapshot,
+    ) -> ResourceMeasurements {
+        let cpu_delta = metric_delta_for_cgroup(
+            &before.cgroup_identity,
+            &after.cgroup_identity,
+            before.cpu_time_ns,
+            after.cpu_time_ns,
+        );
+        let io_delta = device_counter_delta_for_cgroup(
+            &before.cgroup_identity,
+            &after.cgroup_identity,
+            &before.io_write_bytes_by_device,
+            &after.io_write_bytes_by_device,
+        );
+        ResourceMeasurements {
+            scope: "this transient collection-resources cgroup and descendants",
+            sampling: "validated cgroup identity and counters at the workload boundaries; no continuous migration detection; file-cache is current at those boundaries, not a high-water peak",
+            cgroup_identity: SnapshotPair {
+                before: before.cgroup_identity,
+                after: after.cgroup_identity,
+            },
+            cgroup_file_cache_bytes: SnapshotPair {
+                before: before.file_cache_bytes,
+                after: after.file_cache_bytes,
+            },
+            cgroup_cpu_time_ns: CounterPair {
+                before: before.cpu_time_ns,
+                after: after.cpu_time_ns,
+                delta: cpu_delta,
+            },
+            cgroup_io_stat_write_bytes_by_device: CounterPair {
+                before: before.io_write_bytes_by_device.clone(),
+                after: after.io_write_bytes_by_device.clone(),
+                delta: io_delta,
+            },
+        }
     }
 
     fn rss_from_status(status: &str) -> Reading {
@@ -439,6 +782,106 @@ mod memory_peak {
         }
     }
 
+    pub(super) fn resource_snapshot() -> ResourceSnapshot {
+        resource_snapshot_from(
+            Path::new("/proc"),
+            Path::new("/sys/fs/cgroup"),
+            std::process::id(),
+        )
+    }
+
+    pub(super) fn resource_pair(
+        before: ResourceSnapshot,
+        after: ResourceSnapshot,
+    ) -> ResourceMeasurements {
+        resource_measurements(before, after)
+    }
+
+    fn cgroup_target(
+        proc_root: &Path,
+        cgroup_root: &Path,
+        pid: u32,
+    ) -> Result<(String, PathBuf), Reading> {
+        validate_cgroup2_mount(proc_root).map_err(|_| Reading::Unavailable)?;
+        let membership = read_process_cgroup_path(proc_root)?;
+        let cgroup_dir = resolve_cgroup_dir(cgroup_root, &membership)?;
+        verify_process_membership(&cgroup_dir, pid).map_err(|_| Reading::Unavailable)?;
+        Ok((membership, cgroup_dir))
+    }
+
+    fn cgroup_target_stable(
+        proc_root: &Path,
+        cgroup_root: &Path,
+        pid: u32,
+        membership: &str,
+        cgroup_dir: &Path,
+    ) -> bool {
+        read_process_cgroup_path(proc_root).is_ok_and(|after| after == membership)
+            && verify_process_membership(cgroup_dir, pid).is_ok()
+            && validate_cgroup2_mount(proc_root).is_ok()
+            && resolve_cgroup_dir(cgroup_root, membership).is_ok_and(|after| after == cgroup_dir)
+    }
+
+    fn read_resource_snapshot(cgroup_dir: &Path) -> ResourceSnapshot {
+        ResourceSnapshot {
+            cgroup_identity: IdentityReading::Unavailable,
+            file_cache_bytes: read_metric_file(
+                &cgroup_dir.join("memory.stat"),
+                STATUS_MAX,
+                memory_file_cache,
+            ),
+            cpu_time_ns: read_cpu_file(&cgroup_dir.join("cpu.stat")),
+            io_write_bytes_by_device: read_device_counters(
+                &cgroup_dir.join("io.stat"),
+                IO_STAT_MAX,
+            ),
+        }
+    }
+
+    fn unavailable_resource_snapshot() -> ResourceSnapshot {
+        ResourceSnapshot {
+            cgroup_identity: IdentityReading::Unavailable,
+            file_cache_bytes: Reading::Unavailable,
+            cpu_time_ns: MetricReading::Unavailable,
+            io_write_bytes_by_device: DeviceCounters::Unavailable,
+        }
+    }
+
+    fn resource_snapshot_from(proc_root: &Path, cgroup_root: &Path, pid: u32) -> ResourceSnapshot {
+        let (membership, cgroup_dir) = match cgroup_target(proc_root, cgroup_root, pid) {
+            Ok(target) => target,
+            Err(_) => return unavailable_resource_snapshot(),
+        };
+        let identity_before = match cgroup_identity(&cgroup_dir, &membership) {
+            Ok(identity) => identity,
+            Err(_) => return unavailable_resource_snapshot(),
+        };
+        let snapshot = read_resource_snapshot(&cgroup_dir);
+        let identity_after = cgroup_identity(&cgroup_dir, &membership);
+        if cgroup_target_stable(proc_root, cgroup_root, pid, &membership, &cgroup_dir)
+            && identity_after.as_ref() == Ok(&identity_before)
+        {
+            ResourceSnapshot {
+                cgroup_identity: IdentityReading::Available(identity_before),
+                ..snapshot
+            }
+        } else {
+            unavailable_resource_snapshot()
+        }
+    }
+
+    fn cgroup_identity(cgroup_dir: &Path, membership: &str) -> Result<CgroupIdentity, Reading> {
+        let metadata = std::fs::symlink_metadata(cgroup_dir).map_err(|_| Reading::Unavailable)?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(Reading::Unavailable);
+        }
+        Ok(CgroupIdentity {
+            path: membership.to_owned(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+
     pub(super) fn visible_cgroup() -> Reading {
         visible_cgroup_from(
             Path::new("/proc"),
@@ -448,33 +891,16 @@ mod memory_peak {
     }
 
     fn visible_cgroup_from(proc_root: &Path, cgroup_root: &Path, pid: u32) -> Reading {
-        if validate_cgroup2_mount(proc_root).is_err() {
-            return Reading::Unavailable;
-        }
-        let membership = match read_process_cgroup_path(proc_root) {
-            Ok(path) => path,
+        let (membership, cgroup_dir) = match cgroup_target(proc_root, cgroup_root, pid) {
+            Ok(target) => target,
             Err(error) => return error,
         };
-        let cgroup_dir = match resolve_cgroup_dir(cgroup_root, &membership) {
-            Ok(path) => path,
-            Err(error) => return error,
-        };
-        if verify_process_membership(&cgroup_dir, pid).is_err() {
-            return Reading::Unavailable;
-        }
 
         let peak = match read_cgroup_bounded(&cgroup_dir.join("memory.peak"), PEAK_MAX) {
             Ok(value) => peak_value(&value),
             Err(error) => error,
         };
-        let membership_after = match read_process_cgroup_path(proc_root) {
-            Ok(path) => path,
-            Err(_) => return Reading::Unavailable,
-        };
-        if membership_after != membership
-            || verify_process_membership(&cgroup_dir, pid).is_err()
-            || validate_cgroup2_mount(proc_root).is_err()
-        {
+        if !cgroup_target_stable(proc_root, cgroup_root, pid, &membership, &cgroup_dir) {
             return Reading::Unavailable;
         }
         peak
@@ -635,6 +1061,124 @@ mod memory_peak {
         }
 
         #[test]
+        fn parses_named_cgroup_counters_and_checked_device_writes() {
+            assert_eq!(
+                memory_file_cache("anon 1024\nfile 4096\nshmem 512\n"),
+                Reading::Available(4096)
+            );
+            assert_eq!(
+                cpu_usage_ns("usage_usec 17\nuser_usec 10\nsystem_usec 7\n"),
+                MetricReading::Available(17_000)
+            );
+            assert_eq!(
+                io_write_bytes_by_device(
+                    "8:0 rbytes=10 wbytes=11 rios=1 wios=2\n8:16 rbytes=20 wbytes=19 rios=3 wios=4\n"
+                ),
+                DeviceCounters::Available(BTreeMap::from([
+                    ("8:0".into(), 11),
+                    ("8:16".into(), 19),
+                ]))
+            );
+            assert_eq!(memory_file_cache("anon 2\n"), Reading::Missing);
+            assert_eq!(memory_file_cache("file 1\nfile 2\n"), Reading::Invalid);
+            assert_eq!(
+                cpu_usage_ns("usage_usec 18446744073709552\n"),
+                MetricReading::Invalid
+            );
+            assert_eq!(
+                io_write_bytes_by_device("8:0 rbytes=1\n"),
+                DeviceCounters::Missing
+            );
+            assert_eq!(
+                io_write_bytes_by_device("8:0 wbytes=1\n8:0 wbytes=2\n"),
+                DeviceCounters::Invalid
+            );
+            assert_eq!(
+                io_write_bytes_by_device("8:0 wbytes=18446744073709551615\n8:1 wbytes=1\n"),
+                DeviceCounters::Available(BTreeMap::from([
+                    ("8:0".into(), u64::MAX),
+                    ("8:1".into(), 1),
+                ]))
+            );
+        }
+
+        #[test]
+        fn counter_deltas_reject_regression_without_fabricating_zero() {
+            assert_eq!(
+                metric_delta(MetricReading::Missing, MetricReading::Available(1)),
+                MetricReading::Missing
+            );
+            let before = DeviceCounters::Available(BTreeMap::from([
+                ("8:0".into(), 10),
+                ("8:16".into(), 20),
+            ]));
+            let after = DeviceCounters::Available(BTreeMap::from([
+                ("8:0".into(), 17),
+                ("8:16".into(), 26),
+            ]));
+            assert_eq!(
+                device_counter_delta(&before, &after),
+                DeviceCounters::Available(BTreeMap::from([("8:0".into(), 7), ("8:16".into(), 6),]))
+            );
+            assert_eq!(
+                device_counter_delta(
+                    &DeviceCounters::Available(BTreeMap::from([("8:0".into(), 10)])),
+                    &DeviceCounters::Available(BTreeMap::from([("8:0".into(), 9)])),
+                ),
+                DeviceCounters::Invalid
+            );
+            assert_eq!(
+                device_counter_delta(
+                    &DeviceCounters::Available(BTreeMap::from([("8:0".into(), 10)])),
+                    &DeviceCounters::Available(BTreeMap::from([("8:1".into(), 11)])),
+                ),
+                DeviceCounters::Invalid
+            );
+        }
+
+        #[test]
+        fn different_validated_cgroups_reject_plausible_counter_deltas() {
+            let snapshot = |path: &str, inode, cache, cpu, writes| ResourceSnapshot {
+                cgroup_identity: IdentityReading::Available(CgroupIdentity {
+                    path: path.into(),
+                    device: 1,
+                    inode,
+                }),
+                file_cache_bytes: Reading::Available(cache),
+                cpu_time_ns: MetricReading::Available(cpu),
+                io_write_bytes_by_device: DeviceCounters::Available(BTreeMap::from([(
+                    "8:0".into(),
+                    writes,
+                )])),
+            };
+            // All counters rise plausibly, but the endpoints identify separate cgroups.
+            let measurements = resource_measurements(
+                snapshot("/workload-a", 10, 4096, 100, 20),
+                snapshot("/workload-b", 11, 4096, 150, 25),
+            );
+            assert_eq!(
+                measurements.cgroup_cpu_time_ns.delta,
+                MetricReading::Invalid
+            );
+            assert_eq!(
+                measurements.cgroup_io_stat_write_bytes_by_device.delta,
+                DeviceCounters::Invalid
+            );
+            assert_eq!(
+                measurements.cgroup_file_cache_bytes.before,
+                Reading::Available(4096)
+            );
+            assert_eq!(
+                measurements.cgroup_identity.before,
+                IdentityReading::Available(CgroupIdentity {
+                    path: "/workload-a".into(),
+                    device: 1,
+                    inode: 10,
+                })
+            );
+        }
+
+        #[test]
         fn visible_cgroup_peak_requires_root_mount_and_matching_pid() {
             let root = xtask::evidence::non_tmp_tempdir().unwrap();
             let proc_root = root.path().join("proc");
@@ -656,10 +1200,35 @@ mod memory_peak {
             )
             .unwrap();
             std::fs::write(cgroup_dir.join("memory.peak"), "4096\n").unwrap();
+            std::fs::write(cgroup_dir.join("memory.stat"), "anon 1024\nfile 2048\n").unwrap();
+            std::fs::write(
+                cgroup_dir.join("cpu.stat"),
+                "usage_usec 12\nuser_usec 7\nsystem_usec 5\n",
+            )
+            .unwrap();
+            std::fs::write(
+                cgroup_dir.join("io.stat"),
+                "8:0 rbytes=3 wbytes=11 rios=1 wios=2\n8:16 rbytes=7 wbytes=19 rios=3 wios=4\n",
+            )
+            .unwrap();
 
             assert_eq!(
                 visible_cgroup_from(&proc_root, &cgroup_root, std::process::id()),
                 Reading::Available(4096)
+            );
+            let snapshot = resource_snapshot_from(&proc_root, &cgroup_root, std::process::id());
+            assert!(matches!(
+                &snapshot.cgroup_identity,
+                IdentityReading::Available(identity) if identity.path == "/resource-test"
+            ));
+            assert_eq!(snapshot.file_cache_bytes, Reading::Available(2048));
+            assert_eq!(snapshot.cpu_time_ns, MetricReading::Available(12_000));
+            assert_eq!(
+                snapshot.io_write_bytes_by_device,
+                DeviceCounters::Available(BTreeMap::from([
+                    ("8:0".into(), 11),
+                    ("8:16".into(), 19),
+                ]))
             );
             std::fs::write(
                 proc_self.join("mountinfo"),
@@ -669,6 +1238,13 @@ mod memory_peak {
             assert_eq!(
                 visible_cgroup_from(&proc_root, &cgroup_root, std::process::id()),
                 Reading::Unavailable
+            );
+            let snapshot = resource_snapshot_from(&proc_root, &cgroup_root, std::process::id());
+            assert_eq!(snapshot.file_cache_bytes, Reading::Unavailable);
+            assert_eq!(snapshot.cpu_time_ns, MetricReading::Unavailable);
+            assert_eq!(
+                snapshot.io_write_bytes_by_device,
+                DeviceCounters::Unavailable
             );
 
             std::fs::write(
