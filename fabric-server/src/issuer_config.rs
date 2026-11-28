@@ -7,6 +7,8 @@ pub struct IssuerProvision {
     pub physical_reserve_bytes: u64,
     pub aggregate_bytes: u64,
     pub scopes: Vec<IssuerScope>,
+    /// Append-only immutable roster versions; omission does not revoke earlier versions.
+    pub rosters: Vec<IssuerRoster>,
 }
 #[derive(Clone, Debug)]
 pub struct IssuerScope {
@@ -30,4 +32,15 @@ pub(crate) struct ProvisionedPrincipal {
     pub credential_sha256: [u8; 32],
     pub can_submit_corpus: bool,
     pub disclose_receipts: bool,
+}
+
+/// Owner-provisioned roster selection, not an authenticated result or snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssuerRoster {
+    pub scope: String,
+    pub origin: String,
+    pub producer: String,
+    pub cluster_id: String,
+    pub version: u64,
+    pub cases: Vec<String>,
 }
