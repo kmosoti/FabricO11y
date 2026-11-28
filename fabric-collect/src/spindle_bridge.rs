@@ -1388,6 +1388,177 @@ mod v4_bridge_tests {
         }
     }
 
+    // This is a projection witness, not per-record loss metadata or a custody test.
+    // The separately retained raw Spindle record remains the source for fields
+    // that the shared telemetry rows do not preserve.
+    #[test]
+    fn versioned_projection_witness_records_preserved_and_lost_fields() {
+        use fabric::observation::{ObservationV3, REGISTRY_V3, VERSION_V3};
+
+        let run = "00000000-0000-4000-8000-000000000001";
+        let identity = Identity {
+            producer: "producer".into(),
+            generation: "generation".into(),
+            sequence: 7,
+        };
+        let make = |data| ObservationV3 {
+            version: VERSION_V3,
+            registry: REGISTRY_V3.into(),
+            identity: identity.clone(),
+            timestamp_ns: 1_234_567,
+            resource: "worker.service".into(),
+            context: RunContext { run_id: run.into() },
+            data,
+        };
+        let log = make(Data::Log {
+            level: Level::Warn,
+            message: "message".into(),
+        });
+        let raw = serde_json::to_vec(&log).unwrap();
+        let decoded = decode_versioned(&raw).unwrap();
+        let IngestEnvelope::Log(projected) = observation_to_telemetry(&decoded, "node") else {
+            panic!("log")
+        };
+        assert_eq!(
+            (
+                projected.timestamp_ms,
+                projected.level.as_str(),
+                projected.source.as_str(),
+                projected.unit.as_str(),
+                projected.message.as_str()
+            ),
+            (1, "warn", "producer", "worker.service", "message")
+        );
+        let attrs: serde_json::Value = serde_json::from_str(&projected.attributes_json).unwrap();
+        assert_eq!(
+            attrs,
+            serde_json::json!({"kind":"log", "generation":"generation", "sequence":7, "version":3, "context_run_id":run})
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&raw).unwrap()["timestamp_ns"],
+            1_234_567
+        );
+
+        let metric = make(Data::Metric {
+            name: "latency".into(),
+            unit: "ms".into(),
+            value: 2.5,
+            metric_type: MetricType::Gauge,
+            reset: false,
+        });
+        let IngestEnvelope::Metric(projected) = observation_to_telemetry(
+            &decode_versioned(&serde_json::to_vec(&metric).unwrap()).unwrap(),
+            "node",
+        ) else {
+            panic!("metric")
+        };
+        assert_eq!(
+            (
+                projected.timestamp_ms,
+                projected.name.as_str(),
+                projected.value,
+                projected.host.as_str(),
+                projected.slice.as_str(),
+                projected.unit.as_str(),
+                projected.pid
+            ),
+            (1, "latency", 2.5, "node", "spindle", "worker.service", None)
+        );
+        let labels: serde_json::Value = serde_json::from_str(&projected.labels_json).unwrap();
+        assert_eq!(
+            labels,
+            serde_json::json!({"producer":"producer", "generation":"generation", "sequence":7, "metric_unit":"ms", "metric_type":"gauge", "reset":false, "version":3, "context_run_id":run})
+        );
+
+        let json_log = make(Data::JsonLog {
+            fields: serde_json::json!({"message":"structured", "other":"retained"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        });
+        let IngestEnvelope::Log(projected) = observation_to_telemetry(
+            &decode_versioned(&serde_json::to_vec(&json_log).unwrap()).unwrap(),
+            "node",
+        ) else {
+            panic!("json log")
+        };
+        assert_eq!(
+            (
+                projected.timestamp_ms,
+                projected.level.as_str(),
+                projected.source.as_str(),
+                projected.unit.as_str(),
+                projected.message.as_str()
+            ),
+            (1, "info", "producer", "worker.service", "structured")
+        );
+        let attrs: serde_json::Value = serde_json::from_str(&projected.attributes_json).unwrap();
+        assert_eq!(
+            attrs,
+            serde_json::json!({"message":"structured", "other":"retained"})
+        );
+        for key in ["generation", "sequence", "version", "context_run_id"] {
+            assert!(attrs.get(key).is_none());
+        }
+
+        let trace_id = "11111111111111111111111111111111";
+        let span_id = "2222222222222222";
+        let parent = "3333333333333333";
+        let trace = ObservationV4 {
+            version: VERSION_V4,
+            registry: REGISTRY_V4.into(),
+            identity,
+            timestamp_ns: 1_234_567,
+            resource: "worker.service".into(),
+            context: RunContext { run_id: run.into() },
+            data: Data::ServiceRequest {
+                service: "service".into(),
+                operation: "op".into(),
+                duration_ns: 1_500_000,
+                status: Outcome::Error,
+                trace_id: Some(trace_id.into()),
+            },
+            span: SpanContext {
+                trace_id: trace_id.into(),
+                span_id: span_id.into(),
+                parent_span_id: Some(parent.into()),
+            },
+        };
+        let IngestEnvelope::Trace(projected) = observation_to_telemetry(
+            &decode_versioned(&encode_v4(&trace).unwrap()).unwrap(),
+            "node",
+        ) else {
+            panic!("trace")
+        };
+        assert_eq!(
+            (
+                projected.timestamp_ms,
+                projected.trace_id.as_str(),
+                projected.span_id.as_str(),
+                projected.parent_span_id.as_deref(),
+                projected.name.as_str(),
+                projected.service.as_str(),
+                projected.duration_ms,
+                projected.status.as_str()
+            ),
+            (
+                1,
+                trace_id,
+                span_id,
+                Some(parent),
+                "op",
+                "service",
+                1.5,
+                "error"
+            )
+        );
+        let attrs: serde_json::Value = serde_json::from_str(&projected.attributes_json).unwrap();
+        assert_eq!(
+            attrs,
+            serde_json::json!({"kind":"service_request", "producer":"producer", "generation":"generation", "sequence":7, "resource":"worker.service", "context_run_id":run, "version":4})
+        );
+    }
+
     #[test]
     fn explicit_trace_ids_and_parent_are_preserved_for_each_v4_kind() {
         let run = "00000000-0000-4000-8000-000000000001";
