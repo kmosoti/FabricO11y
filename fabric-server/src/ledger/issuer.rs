@@ -154,9 +154,24 @@ pub(crate) fn read_issuer_roster(
     cluster: &str,
     version: u64,
 ) -> Result<Option<IssuerRoster>, String> {
-    let row: Option<(String,String,String)> = tx.query_row("SELECT origin,producer,cases FROM issuer_roster WHERE epoch=?1 AND scope=?2 AND cluster=?3 AND version=?4", params![epoch,scope,cluster,version], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(err)?;
+    if !roster_id(scope) || !roster_id(cluster) || version == 0 || version > i64::MAX as u64 {
+        return Err("invalid roster key".into());
+    }
+    let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM issuer_roster WHERE epoch=?1 AND scope=?2 AND cluster=?3 AND version=?4)", params![epoch,scope,cluster,version], |r| r.get(0)).map_err(err)?;
+    if !exists {
+        return Ok(None);
+    }
+    // Test type and byte length in SQLite before materializing untrusted text.
+    let row: Option<(String,String,String)> = tx.query_row("SELECT r.origin,r.producer,r.cases FROM issuer_roster r JOIN issuer_scope s ON s.epoch=r.epoch AND s.name=r.scope AND s.origin=r.origin WHERE r.epoch=?1 AND r.scope=?2 AND r.cluster=?3 AND r.version=?4 AND typeof(r.origin)='text' AND length(CAST(r.origin AS BLOB)) BETWEEN 1 AND 128 AND typeof(r.producer)='text' AND length(CAST(r.producer AS BLOB)) BETWEEN 1 AND 128 AND typeof(r.cases)='text' AND length(CAST(r.cases AS BLOB)) BETWEEN 2 AND 4096", params![epoch,scope,cluster,version], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(err)?;
+    let row = row.ok_or("corrupt issuer roster")?;
+    let row = Some(row);
     row.map(|(origin, producer, cases)| {
-        let cases: Vec<String> = serde_json::from_str(&cases).map_err(err)?;
+        let decoded: Vec<String> =
+            serde_json::from_str(&cases).map_err(|_| "corrupt issuer roster")?;
+        if serde_json::to_string(&decoded).map_err(err)? != cases {
+            return Err("corrupt issuer roster".into());
+        }
+        let cases = decoded;
         let value = IssuerRoster {
             scope: scope.into(),
             origin,
@@ -268,6 +283,33 @@ impl Ledger {
                     params![requested.epoch, scope.name, scope.allowed_origin, scope.max_rows, scope.max_bytes],
                 ).map_err(err)?;
             }
+        }
+        // Audit all retained rows, including omitted versions, before accepting
+        // a new provision. Bound key bytes before transferring them to Rust.
+        let invalid_keys: u64 = tx.query_row("SELECT count(*) FROM issuer_roster WHERE typeof(scope)!='text' OR length(CAST(scope AS BLOB)) NOT BETWEEN 1 AND 128 OR typeof(cluster)!='text' OR length(CAST(cluster AS BLOB)) NOT BETWEEN 1 AND 128 OR typeof(version)!='integer' OR version<=0", [], |r| r.get(0)).map_err(err)?;
+        let retained: u64 = tx
+            .query_row("SELECT count(*) FROM issuer_roster", [], |r| r.get(0))
+            .map_err(err)?;
+        if invalid_keys != 0 || retained > 256 {
+            return Err("corrupt issuer roster".into());
+        }
+        let mut roster_keys = tx.prepare("SELECT epoch,scope,cluster,version FROM issuer_roster ORDER BY epoch,scope,cluster,version").map_err(err)?;
+        let keys = roster_keys
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, u64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, u64>(3)?,
+                ))
+            })
+            .map_err(err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(err)?;
+        drop(roster_keys);
+        for (epoch, scope, cluster, version) in keys {
+            read_issuer_roster(&tx, epoch, &scope, &cluster, version)?
+                .ok_or("corrupt issuer roster")?;
         }
         if provision.rosters.len() > 256 {
             return Err("issuer roster retention limit".into());
@@ -859,4 +901,41 @@ fn issuer_error(error: issuer::Error) -> String {
         }
     }
     .into()
+}
+
+#[cfg(test)]
+mod roster_read_tests {
+    use super::*;
+    #[test]
+    fn bounded_roster_read_distinguishes_missing_and_corruption() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute("INSERT INTO issuer_scope(epoch,name,origin,row_limit,byte_limit) VALUES(1,'scope','origin',10,10000)", []).unwrap();
+        db.execute("INSERT INTO issuer_roster VALUES(1,'scope','cluster',1,'origin','producer','[\"a\",\"b\"]')", []).unwrap();
+        for (column, value) in [
+            ("cases", "x".repeat(4097)),
+            ("origin", "x".repeat(129)),
+            ("producer", "x".repeat(129)),
+            ("origin", "other".into()),
+            ("cases", "[ \"a\" ]".into()),
+        ] {
+            let sql = format!("UPDATE issuer_roster SET {column}=?1");
+            db.execute(&sql, [&value]).unwrap();
+            let tx = db.transaction().unwrap();
+            assert!(read_issuer_roster(&tx, 1, "scope", "cluster", 1).is_err());
+            drop(tx);
+            db.execute("UPDATE issuer_roster SET origin='origin',producer='producer',cases='[\"a\",\"b\"]'", []).unwrap();
+        }
+        let tx = db.transaction().unwrap();
+        assert!(
+            read_issuer_roster(&tx, 1, "scope", "cluster", 1)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            read_issuer_roster(&tx, 1, "scope", "cluster", 2)
+                .unwrap()
+                .is_none()
+        );
+    }
 }
