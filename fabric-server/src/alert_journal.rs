@@ -53,6 +53,19 @@ pub struct JournalPage {
     pub entries: Vec<JournalEntry>,
     pub next: Option<PagePosition>,
 }
+/// An immutable event with its locally persisted work state sampled at this read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InboxEntry {
+    pub event: JournalEntry,
+    pub work_state: Option<IntentState>,
+}
+/// The frontier fixes event membership, not the sampled work states.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InboxPage {
+    pub through: u64,
+    pub entries: Vec<InboxEntry>,
+    pub next: Option<PagePosition>,
+}
 /// Maximum returned entries per local read.
 pub const MAX_PAGE_ENTRIES: u32 = 64;
 #[derive(Debug)]
@@ -493,6 +506,32 @@ impl AlertJournal {
             through,
             entries,
             next,
+        })
+    }
+    /// Compose a local inbox from a fixed event frontier and current persisted
+    /// work states. Re-reading a frontier can return changed work states. The
+    /// provision checks and positions are local claims, not authentication;
+    /// states do not establish delivery or evidence availability.
+    pub fn read_inbox_page(
+        &self,
+        authority: &str,
+        scope: &str,
+        position: Option<PagePosition>,
+        limit: u32,
+    ) -> Result<InboxPage, JournalError> {
+        let page = self.read_page(authority, scope, position, limit)?;
+        let mut entries = Vec::with_capacity(page.entries.len());
+        for event in page.entries {
+            let work_state = self.intent_state(&event.request_id)?;
+            if event.receipt.intent_id.is_some() != work_state.is_some() {
+                return Err(JournalError::Corrupt);
+            }
+            entries.push(InboxEntry { event, work_state });
+        }
+        Ok(InboxPage {
+            through: page.through,
+            entries,
+            next: page.next,
         })
     }
     /// Inspect an event's local work state. Historical receipt-only intents are
@@ -1114,6 +1153,77 @@ mod tests {
             .apply("auth", "scope", &id, expected, evaluation)
             .unwrap();
         assert_eq!(accepted.version, expected + 1);
+    }
+
+    #[test]
+    fn inbox_freezes_events_and_samples_work_again_after_reopen() {
+        let root = tempfile::tempdir_in(std::env::var_os("TMPDIR").expect("disk TMPDIR")).unwrap();
+        let path = root.path().join("journal");
+        let mut journal = AlertJournal::open(&path, provision(8)).unwrap();
+        let first = journal
+            .apply("auth", "scope", "one", 0, input(1, 1, 11))
+            .unwrap();
+        let second = journal
+            .apply("auth", "scope", "two", 1, input(2, 3, 11))
+            .unwrap();
+        let page = journal.read_inbox_page("auth", "scope", None, 1).unwrap();
+        assert_eq!(page.through, 2);
+        assert_eq!(page.entries[0].event.receipt, first);
+        assert_eq!(page.entries[0].work_state, Some(IntentState::Queued));
+        let cursor = page.next.unwrap();
+        let lease = journal
+            .claim_intent("auth", "scope", "one", Duration::from_secs(30))
+            .unwrap();
+        assert_eq!(
+            journal
+                .read_inbox_page("auth", "scope", None, 1)
+                .unwrap()
+                .entries[0]
+                .work_state,
+            Some(IntentState::Leased)
+        );
+        journal
+            .apply("auth", "scope", "three", 2, input(3, 4, 11))
+            .unwrap();
+        drop(journal);
+        let mut journal = AlertJournal::open(&path, provision(8)).unwrap();
+        assert!(matches!(
+            journal.abandon_intent(lease),
+            Err(JournalError::Stale)
+        ));
+        let first_again = journal.read_inbox_page("auth", "scope", None, 1).unwrap();
+        assert_eq!(first_again.entries[0].event.receipt, first);
+        assert_eq!(
+            first_again.entries[0].work_state,
+            Some(IntentState::Uncertain)
+        );
+        let last = journal
+            .read_inbox_page("auth", "scope", Some(cursor), 2)
+            .unwrap();
+        assert_eq!(last.through, 2);
+        assert_eq!(last.entries.len(), 1);
+        assert_eq!(last.entries[0].event.receipt, second);
+        assert!(last.next.is_none());
+        assert!(matches!(
+            journal.read_inbox_page("other", "scope", None, 1),
+            Err(JournalError::ScopeMismatch)
+        ));
+        assert!(matches!(
+            journal.read_inbox_page(
+                "auth",
+                "scope",
+                Some(PagePosition {
+                    through: 2,
+                    after: 2
+                }),
+                1
+            ),
+            Err(JournalError::Invalid)
+        ));
+        assert!(matches!(
+            journal.read_inbox_page("auth", "scope", None, 0),
+            Err(JournalError::Invalid)
+        ));
     }
 
     #[test]
