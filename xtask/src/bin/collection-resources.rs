@@ -524,10 +524,8 @@ mod memory_peak {
                     Ok(value) => value,
                     Err(_) => return DeviceCounters::Invalid,
                 };
-                if key == "wbytes" {
-                    if writes.replace(value).is_some() {
-                        return DeviceCounters::Invalid;
-                    }
+                if key == "wbytes" && writes.replace(value).is_some() {
+                    return DeviceCounters::Invalid;
                 }
             }
             let Some(writes) = writes else {
