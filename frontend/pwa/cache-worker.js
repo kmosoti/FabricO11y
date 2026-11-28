@@ -1,10 +1,11 @@
 /* Build injects const SHELL = {...} before this file. No runtime discovery. */
 'use strict';
 const MAX_TOTAL = 8 * 1024 * 1024;
-const NAME = 'fabric-public-shell-' + SHELL.generation;
+const PREFIX = 'fabric-public-shell-' + SHELL.scopeId + '-';
+const NAME = PREFIX + SHELL.generation;
 const hex = bytes => Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
 function validate() {
-  if (!/^[a-f0-9]{64}$/.test(SHELL.generation) || !/^\/[a-zA-Z0-9/_-]+\/$/.test(SHELL.scopePath) ||
+  if (!/^[a-f0-9]{64}$/.test(SHELL.scopeId) || !/^[a-f0-9]{64}$/.test(SHELL.generation) || !/^\/[a-zA-Z0-9/_-]+\/$/.test(SHELL.scopePath) ||
       !Array.isArray(SHELL.assets) || !SHELL.assets.length || SHELL.assets.length > 16) throw Error('invalid descriptor');
   let total = 0; const names = new Set();
   for (const a of SHELL.assets) {
@@ -48,6 +49,15 @@ self.addEventListener('install', event => event.waitUntil((async () => {
     }
   } catch (error) { await caches.delete(NAME); throw error; }
 })()));
+// Activation waits for the previous worker's controlled clients to close.
+self.addEventListener('activate', event => event.waitUntil((async () => {
+  for (const name of await caches.keys()) {
+    if (name.startsWith(PREFIX) && name !== NAME && /^[a-f0-9]{64}$/.test(name.slice(PREFIX.length))) await caches.delete(name);
+  }
+})()));
+self.addEventListener('message', event => {
+  if (event.data === 'fabric-shell-generation' && event.ports.length === 1) event.ports[0].postMessage(SHELL.generation);
+});
 self.addEventListener('fetch', event => {
   const url = new URL(event.request.url);
   if (event.request.method !== 'GET' || url.origin !== self.location.origin || url.search || url.hash) return;

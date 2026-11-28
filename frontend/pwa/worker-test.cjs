@@ -7,7 +7,7 @@ const vm = require('node:vm');
 const source = fs.readFileSync(__dirname + '/cache-worker.js', 'utf8');
 const bytes = Buffer.from('public shell');
 const digest = require('node:crypto').createHash('sha256').update(bytes).digest('hex');
-const descriptor = {generation: 'a'.repeat(64), scopePath: '/pwa/app/', assets: [{path:'index.html', size:bytes.length, sha256:digest, type:'text/html'}]};
+const descriptor = {scopeId:'b'.repeat(64), generation: 'a'.repeat(64), scopePath: '/pwa/app/', assets: [{path:'index.html', size:bytes.length, sha256:digest, type:'text/html'}]};
 function harness(makeResponse) {
   const handlers = {}, stores = new Map(), calls = [];
   const caches = {
@@ -24,8 +24,9 @@ function harness(makeResponse) {
     fetch:async (url, options) => { calls.push({url,options}); return makeResponse(); }};
   vm.runInNewContext(source, context);
   const install = () => { let p; handlers.install({waitUntil:x => { p=x; }}); return p; };
+  const activate = () => { let p; handlers.activate({waitUntil:x => { p=x; }}); return p; };
   const fetchEvent = (url, method='GET') => { let p; handlers.fetch({request:{url,method}, respondWith:x=>{p=x;}}); return p; };
-  return {install, fetchEvent, stores, calls};
+  return {install, activate, fetchEvent, stores, calls};
 }
 (async () => {
   let h = harness(() => new Response(bytes));
@@ -38,7 +39,10 @@ function harness(makeResponse) {
   assert.equal(h.fetchEvent('https://example.test/pwa/app/index.html?x=1'), undefined);
   await assert.rejects(h.install(), /generation already exists/);
   assert.equal(h.stores.size, 1);
-  [...h.stores.values()][0].clear();
+  const old = 'fabric-public-shell-' + descriptor.scopeId + '-' + 'c'.repeat(64);
+  h.stores.set(old, new Map()); h.stores.set('another-app', new Map());
+  await h.activate(); assert.equal(h.stores.has(old), false); assert.equal(h.stores.has('another-app'), true);
+  h.stores.get('fabric-public-shell-' + descriptor.scopeId + '-' + descriptor.generation).clear();
   assert.equal((await h.fetchEvent('https://example.test/pwa/app/index.html')).status, 503);
   for (const bad of [() => new Response('wrong'), () => new Response(Buffer.alloc(bytes.length+1)), () => new Response(null,{status:403})]) {
     h = harness(bad); await assert.rejects(h.install()); assert.equal(h.stores.size, 0);
