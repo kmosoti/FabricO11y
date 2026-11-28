@@ -3228,6 +3228,11 @@ fn protected_capture_fixture(nested: bool) {
     };
     let expected_capture = independent_sha256(captured);
     let expected_policy = independent_sha256(policy_text.as_bytes());
+    assert_ne!(expected_capture, forbidden_hash);
+    assert_eq!(
+        confirmed["original_artifact_digest"]["hex"],
+        expected_capture
+    );
     assert_eq!(
         confirmed["capture"]["captured_digest"]["hex"],
         expected_capture
@@ -3260,6 +3265,10 @@ fn protected_capture_fixture(nested: bool) {
         "{verified}"
     );
     clean(verified.to_string().as_bytes());
+    assert_eq!(
+        verified["verified_application"]["result"]["original_artifact_digest"]["hex"],
+        expected_capture
+    );
     let mut rows = Vec::new();
     read_lane(&source, 1, &mut rows).unwrap();
     assert_eq!(rows.len(), 1);
@@ -3279,5 +3288,53 @@ fn protected_capture_fixture(nested: bool) {
     };
     clean(row.raw.as_bytes());
     assert_eq!(row.raw.as_bytes(), rows[0].1);
+    let canonical_observation = observation::decode_versioned(row.raw.as_bytes()).unwrap();
+    let Data::JsonLog { fields } = canonical_observation.data() else {
+        panic!("expected protected application record");
+    };
+    let protected = &fields["fabrico11y.application_result.protected.v2"];
+    assert_eq!(
+        protected["result"]["original_artifact_digest"]["hex"],
+        expected_capture
+    );
+    assert_eq!(
+        protected["capture"]["captured_digest"]["hex"],
+        expected_capture
+    );
+    assert_ne!(
+        protected["result"]["original_artifact_digest"]["hex"],
+        forbidden_hash
+    );
+
+    // A different excluded sibling changes the raw input but not the captured artifact.
+    let changed_raw = if nested {
+        r#"{"env":{"REGION":"visible","TOKEN":"FORBIDDEN-TOKEN","FORBIDDEN-NAME":"OTHER-FORBIDDEN"},"samples":[1,2]}"#
+    } else {
+        r#"{"allowed":"visible","FORBIDDEN-NAME":"OTHER-FORBIDDEN"}"#
+    };
+    assert_ne!(independent_sha256(changed_raw.as_bytes()), forbidden_hash);
+    let mut changed = report.clone();
+    changed["report_id"] = json!("00000000-0000-4001-8000-000000000002");
+    changed["artifact_json"] = json!(changed_raw);
+    batch_send(&mut adapter, &changed);
+    let changed_reply = batch_reply(&replies);
+    assert_eq!(changed_reply["delivery_state"], "custody_confirmed");
+    assert_eq!(
+        changed_reply["original_artifact_digest"]["hex"],
+        expected_capture
+    );
+    assert_eq!(
+        changed_reply["capture"]["captured_digest"]["hex"],
+        expected_capture
+    );
+    assert_eq!(
+        changed_reply["capture"]["policy_digest"]["hex"],
+        expected_policy
+    );
+    assert_eq!(
+        changed_reply["capture"]["omissions"],
+        confirmed["capture"]["omissions"]
+    );
+    assert!(!changed_reply.to_string().contains("OTHER-FORBIDDEN"));
     adapter.kill_wait();
 }
