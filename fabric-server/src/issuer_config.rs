@@ -34,8 +34,9 @@ pub(crate) struct ProvisionedPrincipal {
     pub disclose_receipts: bool,
 }
 
-/// Owner-provisioned roster selection, not an authenticated result or snapshot.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Ordered membership supplied through explicit owner provisioning.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IssuerRoster {
     pub scope: String,
     pub origin: String,
