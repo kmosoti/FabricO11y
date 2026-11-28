@@ -546,7 +546,12 @@ fn close_has_bounded_latency_during_outage_and_failed_encode_keeps_sequence() {
 #[test]
 fn maximum_valid_record_remains_readable_over_framed_response() {
     let temp = tempfile::tempdir().unwrap();
-    let config = config(temp.path());
+    let mut config = config(temp.path());
+    // Use the shipped budget for this maximum-size round trip. The short
+    // fixture budget is useful for tests that assert a stalled peer expires.
+    let packaged: serde_json::Value =
+        serde_json::from_str(include_str!("../../config/spindle.json")).unwrap();
+    config.client_timeout_ms = packaged["client_timeout_ms"].as_u64().unwrap();
     let _daemon = Running::start(config.clone());
     let mut value = sample(1);
     value.data = Data::Log {
