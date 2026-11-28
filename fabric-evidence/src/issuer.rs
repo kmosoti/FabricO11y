@@ -392,7 +392,7 @@ mod tests {
     #[test]
     fn review_seal_and_acceptance_permissions_are_independent() {
         let peer = binding();
-        for (kind, allowed_kind) in [
+        for (kind, denied_kind) in [
             (RecordKind::ReviewSeal, RecordKind::ProposalAcceptance),
             (RecordKind::ProposalAcceptance, RecordKind::ReviewSeal),
         ] {
@@ -401,12 +401,12 @@ mod tests {
             let mut g = grant(&peer);
             g.seal_review = kind == RecordKind::ReviewSeal;
             g.accept_review = kind == RecordKind::ProposalAcceptance;
-            assert_eq!(
+            assert!(matches!(
                 decide(&peer, &g, &req, 4, |_| Ok(None)),
                 Ok(Decision::Commit { .. })
-            );
+            ));
 
-            req.kind = allowed_kind;
+            req.kind = denied_kind;
             assert_eq!(
                 decide(&peer, &g, &req, 4, |_| panic!("denied lookup")),
                 Err(Error::Denied)
