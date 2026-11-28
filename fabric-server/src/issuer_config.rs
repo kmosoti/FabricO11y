@@ -24,6 +24,7 @@ pub struct IssuerPrincipal {
     pub credential_generation: u64,
     pub credential_file: PathBuf,
     pub can_submit_corpus: bool,
+    pub can_freeze_snapshot: bool,
     pub disclose_receipts: bool,
 }
 #[derive(Clone, Debug)]
@@ -31,6 +32,7 @@ pub(crate) struct ProvisionedPrincipal {
     pub binding: fabric_evidence::issuer::Binding,
     pub credential_sha256: [u8; 32],
     pub can_submit_corpus: bool,
+    pub can_freeze_snapshot: bool,
     pub disclose_receipts: bool,
 }
 
@@ -44,4 +46,5 @@ pub struct IssuerRoster {
     pub cluster_id: String,
     pub version: u64,
     pub cases: Vec<String>,
+    pub definition: fabric_evidence::durable_snapshot::Definition,
 }

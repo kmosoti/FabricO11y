@@ -504,6 +504,7 @@ impl Server {
                         binding: binding.clone(),
                         credential_sha256: Sha256::digest(token.as_bytes()).into(),
                         can_submit_corpus: principal.can_submit_corpus,
+                        can_freeze_snapshot: principal.can_freeze_snapshot,
                         disclose_receipts: principal.disclose_receipts,
                     });
                 }
@@ -1418,7 +1419,7 @@ fn handle(
     if issuer.is_some()
         && !matches!(
             &request,
-            Request::IssueCorpusRecord { .. } | Request::ReadIssuedCorpusRecord { .. }
+            Request::IssueEvidenceRecord { .. } | Request::ReadIssuedEvidenceRecord { .. }
         )
     {
         return Err("issuer credential cannot perform this operation".into());
@@ -1519,15 +1520,16 @@ fn handle(
                     Some(checkpoint),
                 )
         }
-        Request::IssueCorpusRecord { request } => {
+        Request::IssueEvidenceRecord { request } => {
             let issuer = issuer.ok_or("issuer credential required")?;
-            let receipt = canonical_state(ledger, reads)?.issue_corpus_record(issuer, &request)?;
-            Ok(Response::CorpusRecordIssued { receipt })
+            let receipt =
+                canonical_state(ledger, reads)?.issue_evidence_record(issuer, &request)?;
+            Ok(Response::EvidenceRecordIssued { receipt })
         }
-        Request::ReadIssuedCorpusRecord { request } => {
+        Request::ReadIssuedEvidenceRecord { request } => {
             let issuer = issuer.ok_or("issuer credential required")?;
             let readback = canonical_state(ledger, reads)?.read_issued_record(issuer, &request)?;
-            Ok(Response::IssuedCorpusRecord { readback })
+            Ok(Response::IssuedEvidenceRecord { readback })
         }
         Request::AcceptPlan { body } => {
             let writer = writer.ok_or("decision writer credential required")?;

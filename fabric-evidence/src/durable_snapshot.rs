@@ -47,6 +47,19 @@ pub struct Definition {
     pub aggregation: Aggregation,
 }
 
+impl Definition {
+    pub fn validate(&self) -> Result<(), DurableError> {
+        MeasurementDefinition::new(
+            self.evaluator.clone(),
+            self.configuration.clone(),
+            self.unit.clone(),
+            self.aggregation.clone(),
+        )
+        .map_err(|_| DurableError::InvalidReference)?;
+        Ok(())
+    }
+}
+
 /// Schema for an optional scalar reported by an independently retained case.
 pub const CASE_MEASUREMENT_SCHEMA: &str = "fabric.snapshot.case-measurement.v1";
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -168,13 +181,7 @@ impl Payload {
         {
             return Err(DurableError::InvalidCutoff);
         }
-        MeasurementDefinition::new(
-            self.definition.evaluator.clone(),
-            self.definition.configuration.clone(),
-            self.definition.unit.clone(),
-            self.definition.aggregation.clone(),
-        )
-        .map_err(|_| DurableError::InvalidReference)?;
+        self.definition.validate()?;
         if self.cases.is_empty() || self.cases.len() > MAX_DURABLE_CASES {
             return Err(DurableError::InvalidCases);
         }

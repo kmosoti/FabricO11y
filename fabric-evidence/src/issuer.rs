@@ -19,22 +19,113 @@ pub struct Grant {
     pub binding: Binding,
     pub active: bool,
     pub submit_corpus: bool,
+    pub freeze_snapshot: bool,
     pub disclose_receipts: bool,
 }
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CorpusKind {
+pub enum RecordKind {
     Revision,
     Relation,
     Attestation,
+    FrozenSnapshot,
 }
-impl CorpusKind {
+impl RecordKind {
     pub fn tag(self) -> u8 {
         match self {
             Self::Revision => 1,
             Self::Relation => 2,
             Self::Attestation => 3,
+            Self::FrozenSnapshot => 5,
         }
+    }
+}
+
+/// Frozen-view bindings are claims until a transactional adapter resolves every
+/// referenced issued roster, parent and retained raw source under the same scope.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotParent {
+    pub ordinal: u64,
+    pub record_sha256: [u8; 32],
+}
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct KnownSource {
+    pub case_id: String,
+    pub raw_sha256: [u8; 32],
+}
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrozenSnapshotBinding {
+    pub roster_cluster: String,
+    pub roster_version: u64,
+    pub roster_record_sha256: [u8; 32],
+    pub parent: Option<SnapshotParent>,
+    pub known_sources: Vec<KnownSource>,
+    pub snapshot_result: Vec<u8>,
+}
+impl FrozenSnapshotBinding {
+    fn validate(&self) -> Result<(), Error> {
+        if !valid(&self.roster_cluster)
+            || self.roster_version == 0
+            || self.roster_version > i64::MAX as u64
+            || self.known_sources.len() > crate::durable_snapshot::MAX_DURABLE_CASES
+            || self
+                .parent
+                .as_ref()
+                .is_some_and(|p| p.ordinal == 0 || p.ordinal > i64::MAX as u64)
+        {
+            return Err(Error::Invalid);
+        }
+        let result = crate::ApplicationResult::decode_bounded(&self.snapshot_result)
+            .map_err(|_| Error::Invalid)?;
+        if result.encode_bounded().map_err(|_| Error::Invalid)? != self.snapshot_result {
+            return Err(Error::Invalid);
+        }
+        let snapshot = crate::durable_snapshot::DurableSnapshot::from_result(result)
+            .map_err(|_| Error::Invalid)?;
+        if snapshot.result().parent_report_id().is_some() != self.parent.is_some() {
+            return Err(Error::Invalid);
+        }
+        let mut expected = snapshot
+            .payload()
+            .cases
+            .iter()
+            .filter(|case| {
+                matches!(
+                    &case.evidence,
+                    crate::durable_snapshot::CaseEvidence::Known { .. }
+                )
+            })
+            .map(|case| case.id.as_str());
+        for source in &self.known_sources {
+            if !valid(&source.case_id) || expected.next() != Some(source.case_id.as_str()) {
+                return Err(Error::Invalid);
+            }
+        }
+        if expected.next().is_some() {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        self.validate()?;
+        let bytes = serde_json::to_vec(self).map_err(|_| Error::Invalid)?;
+        if bytes.len() > MAX_RECORD_BYTES {
+            return Err(Error::Invalid);
+        }
+        Ok(bytes)
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() > MAX_RECORD_BYTES {
+            return Err(Error::Invalid);
+        }
+        let value: Self = serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?;
+        if value.encode()? != bytes {
+            return Err(Error::Invalid);
+        }
+        Ok(value)
     }
 }
 
@@ -49,7 +140,7 @@ pub struct RetainedSource {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
-    pub kind: CorpusKind,
+    pub kind: RecordKind,
     pub receiver: String,
     pub scope: String,
     pub restore_epoch: u64,
@@ -61,7 +152,7 @@ pub struct Request {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReadRecord {
-    pub kind: CorpusKind,
+    pub kind: RecordKind,
     pub ordinal: u64,
     pub receiver: String,
     pub scope: String,
@@ -92,7 +183,7 @@ pub struct ReceiptKey<'a> {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Receipt {
-    pub kind: CorpusKind,
+    pub kind: RecordKind,
     pub receiver: String,
     pub scope: String,
     pub restore_epoch: u64,
@@ -163,7 +254,10 @@ pub fn decide(
     lookup: impl FnOnce(ReceiptKey<'_>) -> Result<Option<Prior>, Error>,
 ) -> Result<Decision, Error> {
     if !grant.active
-        || !grant.submit_corpus
+        || !match request.kind {
+            RecordKind::FrozenSnapshot => grant.freeze_snapshot,
+            _ => grant.submit_corpus,
+        }
         || !grant.disclose_receipts
         || peer != &grant.binding
         || request.receiver != peer.receiver
@@ -229,7 +323,7 @@ mod tests {
             restore_epoch: 3,
             command_id: "cmd".into(),
             expected_frontier: 4,
-            kind: CorpusKind::Revision,
+            kind: RecordKind::Revision,
             canonical_record: vec![1, 2],
             source: RetainedSource {
                 origin: "origin".into(),
@@ -243,8 +337,39 @@ mod tests {
             binding: b.clone(),
             active: true,
             submit_corpus: true,
+            freeze_snapshot: false,
             disclose_receipts: true,
         }
+    }
+    #[test]
+    fn freeze_and_corpus_permissions_are_independent_and_tags_are_distinct() {
+        let peer = binding();
+        let corpus = request();
+        let mut freeze = corpus.clone();
+        freeze.kind = RecordKind::FrozenSnapshot;
+        let mut only_freeze = grant(&peer);
+        only_freeze.submit_corpus = false;
+        only_freeze.freeze_snapshot = true;
+        assert_eq!(
+            decide(&peer, &only_freeze, &corpus, 4, |_| panic!("denied lookup")),
+            Err(Error::Denied)
+        );
+        assert!(matches!(
+            decide(&peer, &only_freeze, &freeze, 4, |_| Ok(None)),
+            Ok(Decision::Commit { .. })
+        ));
+        assert_eq!(
+            decide(&peer, &grant(&peer), &freeze, 4, |_| panic!(
+                "denied lookup"
+            )),
+            Err(Error::Denied)
+        );
+        assert_ne!(
+            digest(&corpus, &peer.principal),
+            digest(&freeze, &peer.principal)
+        );
+        assert_eq!(RecordKind::FrozenSnapshot.tag(), 5);
+        assert_eq!(FrozenSnapshotBinding::decode(b"{}"), Err(Error::Invalid));
     }
     #[test]
     fn denial_precedes_lookup_for_all_binding_and_permission_failures() {
@@ -341,7 +466,7 @@ mod tests {
             Err(Error::StaleFrontier)
         );
         let mut other_kind = r.clone();
-        other_kind.kind = CorpusKind::Attestation;
+        other_kind.kind = RecordKind::Attestation;
         assert_eq!(
             decide(&b, &grant(&b), &other_kind, 9, |_| Ok(Some(prior.clone()))),
             Err(Error::Conflict)
