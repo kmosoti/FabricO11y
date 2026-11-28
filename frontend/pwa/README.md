@@ -1,31 +1,40 @@
-# Experimental public shell cache
+# Experimental optional PWA package
 
-This directory is a source-only building block, not an installable application
-or a qualified PWA. `cache-worker.js` defines an isolated worker cache installer
-for a build-generated `SHELL` descriptor injected before the worker source.
-The descriptor supplies `generation` (64 lowercase hexadecimal characters),
-`scopePath` (an absolute same-origin path ending in `/`), and `assets`, an
-array of `{path, size, sha256, type}`. Every path must be a direct child of
-the scope and each represents public, credential-free bytes. Total asset bytes
-are limited to 8 MiB and entries to 16. Worker script and descriptor are served
-over trusted HTTPS. SHA-256 detects disagreement with the build descriptor; it
-does not authenticate the origin or provide a signature.
+Assemble a separate package from an existing Trunk build using
+`node frontend/pwa/assemble.cjs /absolute/trunk-dist /absolute/new-output`.
+The input must contain exactly the existing four Trunk assets (and optionally
+an empty `.trunk-lock`). The output is independent of the standard static
+archive. Serve its contents at `/pwa/` on an owner-managed HTTPS origin; public
+files must be accessible without credentials and without redirects. The owner
+continues to provision same-origin authenticated `/api/v1/query` separately.
+Use `/pwa/` and deliberately select **Enable public shell** before opening the
+application. HTTP is accepted only on localhost or 127.0.0.1 for private tests.
 
-The installer fetches each exact URL with credentials omitted, redirect refused
-and `no-store`, verifies bytes and only completes installation after all assets
-are cached. A failed installation deletes its incomplete cache. For controlled
-clients, exact listed GET paths are served only from the verified cache; missing
-or corrupted entries return an explicit 503 and never fall back to network.
-All other traffic bypasses this worker, including API calls. No `skipWaiting`
-or `clients.claim` is used. Activation retains old caches: safe multi-client
-retirement and storage bounds remain unresolved. Repeated versions therefore
-need owner cleanup only after no clients use them.
+The build emits exact asset lengths and SHA-256 digests, a fixed worker scoped
+to `/pwa/app/`, a web manifest and 180, 192 and 512 pixel PNG icons. Digests
+check agreement with the build descriptor; they are not signatures. The worker
+fetches only listed public files with credentials omitted, refuses redirects,
+bounds bytes and waits at most 15 seconds per fetch. Failed installation removes
+its incomplete generation. Controlled exact listed GETs are served only after
+cache bytes are rechecked; missing or corrupted bytes fail with 503. Other
+requests bypass the worker, including all queries and private response bodies.
+The app does not start if opened without this scope's worker.
 
-No generator, registration UI, web manifest, icons, navigation/bootstrap
-protocol, version cleanup, update/status UX, browser integration, or mobile
-qualification is provided by this slice. In particular, uncontrolled navigation
-can still use the network. Do not deploy this building block as an offline app
-until those paths are designed and independently tested. Existing static
-archives and browser behavior are unchanged.
+No forced activation is used. An update waits for old controlled tabs to close;
+setup reports a waiting or stale worker and requires explicit retry. Once the
+new worker activates, it removes only old caches bearing this exact scope's
+owned generation prefix. Existing generation collisions are refused, including
+orphaned caches left by interruption: close app tabs and clear the site's
+storage before retry. Rollback is a deliberate redeployment and uses the same
+normal waiting mechanism. Offline means only the public shell may be available;
+query results and authorization are never represented as current offline.
 
-Run the source-level negative fixture with `node frontend/pwa/worker-test.cjs`.
+This is a draft: browser lifecycle, concurrent tabs, quota eviction, deployment
+headers, holder authentication and real iOS/Android installation have not been
+qualified. In particular the status text reports browser connectivity hints,
+not proof of server reachability. Treat real device accessibility, screen reader,
+rotation, keyboard, safe area and cold/warm/offline measurements as outstanding.
+The standard web and headless packages remain unchanged.
+
+Run source protocol checks with `node frontend/pwa/worker-test.cjs`. These are
+not a substitute for browser lifecycle and real-device tests.
