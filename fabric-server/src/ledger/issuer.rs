@@ -305,7 +305,13 @@ fn audit_rosters(tx: &Transaction<'_>, authority: &str, active: &Activation) -> 
             |row| row.get(0),
         )
         .map_err(err)?;
-    if total > 256 || actual != total || keys.len() as u64 != total {
+    let scope_count_mismatch: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM issuer_scope s WHERE s.epoch=?1 AND s.roster_count !=
+         (SELECT count(*) FROM issuer_record r WHERE r.epoch=s.epoch AND r.scope=s.name AND r.kind=4))",
+        [active.epoch],
+        |row| row.get(0),
+    ).map_err(err)?;
+    if total > 256 || actual != total || keys.len() as u64 != total || scope_count_mismatch {
         return Err("corrupt issuer roster inventory".into());
     }
     for (scope, key) in keys {
@@ -1074,6 +1080,15 @@ mod roster_read_tests {
             );
             tx.rollback().unwrap();
         }
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO issuer_scope(epoch,name,origin,row_limit,byte_limit) VALUES(1,?1,?2,1,10000)",
+            params!["another", "origin"]).unwrap();
+        // Preserve the global count while shifting one unbacked row across scopes.
+        tx.execute("UPDATE issuer_scope SET roster_count=1-roster_count", [])
+            .unwrap();
+        assert!(audit_rosters(&tx, "receiver", &active).is_err());
+        tx.rollback().unwrap();
+
         let tx = db.transaction().unwrap();
         tx.execute("DELETE FROM issuer_record", []).unwrap();
         assert!(audit_rosters(&tx, "receiver", &active).is_err());
