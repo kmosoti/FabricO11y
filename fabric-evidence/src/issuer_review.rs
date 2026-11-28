@@ -24,6 +24,7 @@ pub struct ReviewHandoff {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+/// A verified historical selection at an explicit issued decision ordinal.
 pub struct VerifiedReviewHandoff {
     handoff: ReviewHandoff,
     initial: crate::issuer::FrozenSnapshotBinding,
@@ -49,7 +50,11 @@ impl VerifiedReviewHandoff {
         &self.seals
     }
 
-    pub fn decision(&self) -> &ProposalAcceptance {
+    pub fn as_of_issuer_ordinal(&self) -> u64 {
+        self.handoff.decision.ordinal
+    }
+
+    pub fn selected_decision(&self) -> &ProposalAcceptance {
         &self.decision
     }
 }

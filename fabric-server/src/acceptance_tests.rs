@@ -3486,7 +3486,41 @@ fn issued_frozen_snapshot_preserves_eight_case_cutoffs_after_reopen() {
             .iter()
             .all(|seal| seal.objections == vec![IssuedRef::from(&dissent_receipt)])
     );
-    assert_eq!(verified.decision().seal, IssuedRef::from(&reopened_receipt));
+    assert_eq!(verified.as_of_issuer_ordinal(), latest.ordinal);
+    assert_eq!(
+        verified.selected_decision().seal,
+        IssuedRef::from(&reopened_receipt)
+    );
+    let mut historical = handoff.clone();
+    historical.decision = IssuedRef::from(&original_decision_receipt);
+    historical
+        .records
+        .retain(|record| record.receipt.ordinal <= historical.decision.ordinal);
+    let earlier = issuer_review::export_handoff(&historical).unwrap();
+    let historical =
+        issuer_review::verify_handoff(&earlier, Sha256::digest(&earlier).into(), |request| {
+            match exchange(
+                &address,
+                BETA_REVIEW,
+                &Request::ReadIssuedEvidenceRecord { request },
+            ) {
+                Response::IssuedEvidenceRecord { readback } => Ok(readback),
+                _ => Err(fabric_evidence::issuer::Error::Denied),
+            }
+        })
+        .unwrap();
+    assert_eq!(
+        historical.as_of_issuer_ordinal(),
+        original_decision_receipt.ordinal
+    );
+    assert_eq!(
+        historical.selected_decision().seal,
+        IssuedRef::from(&first_seal_receipt)
+    );
+    assert_eq!(
+        historical.seals()[0].objections,
+        vec![IssuedRef::from(&dissent_receipt)]
+    );
     let dissent_verified = verified
         .handoff()
         .records
