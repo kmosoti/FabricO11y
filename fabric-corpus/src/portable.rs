@@ -322,7 +322,12 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn decode_revision(bytes: &[u8]) -> Result<RevisionBody, PortableError> {
+/// Decode exactly one canonical revision; this does not authenticate its source
+/// or establish that its parents are admitted or retained.
+pub fn decode_revision(bytes: &[u8]) -> Result<RevisionBody, PortableError> {
+    if bytes.len() > MAX_CANONICAL_BYTES {
+        return Err(PortableError::Limit);
+    }
     let mut r = Reader::new(bytes);
     r.expect(REVISION_MAGIC)?;
     let object_id = r.string(MAX_CANONICAL_BYTES)?;
