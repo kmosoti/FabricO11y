@@ -376,7 +376,9 @@ is present; mobile behavior has not been qualified.
 
 ```mermaid
 flowchart LR
-    DOM["Optional browser renderer"] --> CORE["Typed run reducer and pinned snapshot"]
+    SETUP["Opt-in PWA setup"] -->|"explicit browser registration"| CACHE["Verified public assets"]
+    CACHE --> DOM["Optional browser renderer"]
+    DOM --> CORE["Typed run reducer and pinned snapshot"]
     DOM -->|"same-origin HTTPS"| PROXY["Owner-managed proxy and authenticated holder"]
     PROXY -->|"private Unix socket; same UID"| GATEWAY["Scoped read gateway"]
     GATEWAY -->|"authenticated loopback"| CANONICAL["Canonical query service"]
@@ -386,8 +388,13 @@ The proxy and holder authentication are separately provisioned: the Unix
 socket trusts all processes with the gateway UID. Browser-supplied authority
 and scope are not grants. The gateway does not itself establish a browser
 session, and closing a connection does not establish that backend query work
-has stopped. Browser and mobile runtime behavior, Tauri, PWA or offline cache,
-and the external holder-authenticated deployment remain unqualified.
+has stopped. The separately assembled PWA shell registers a service worker
+from an explicit setup action. Its scoped worker verifies and caches public
+assets for one generation. Application queries flow through the owner-managed
+proxy. The optional [PWA archive](../frontend/pwa/README.md) has separate
+checksums in develop preflight. Installed mobile profiles, browser-managed quota,
+Tauri, and the external holder-authenticated deployment require further
+qualification. See the [public shell decision](../knowledge/decisions/D-0307-opt-in-public-shell.md).
 
 `cargo xtask architecture` checks locked root dependencies and the headless
 runtime and build graph, and reads locked offline metadata for each optional
