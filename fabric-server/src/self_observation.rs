@@ -357,6 +357,7 @@ mod tests {
             writers: Default::default(),
             writer_bindings: Default::default(),
             alerts: Default::default(),
+            issuers: Default::default(),
             nodes: [
                 ("service-telemetry".into(), "separate-telemetry-key".into()),
                 ("workload".into(), "node-key".into()),

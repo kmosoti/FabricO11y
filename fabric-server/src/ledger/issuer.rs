@@ -1,0 +1,570 @@
+//! Issuer state is owned by the canonical SQLite receiver. Only the authenticated
+//! request adapter may supply a binding. The ledger always rechecks the grant.
+
+use super::{Ledger, RESERVE, err};
+use crate::issuer_config::{IssuerProvision, ProvisionedPrincipal};
+use fabric::observation;
+use fabric_corpus::{RevisionBody, SourceClaim};
+use fabric_evidence::issuer::{self, Binding, Decision, Grant, Prior, Receipt, Request};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+
+const MAX_PARENTS: usize = 64;
+const MAX_PERSISTED_PRINCIPALS: u64 = 128;
+const MAX_PERSISTED_SCOPES: u64 = 16;
+const MAX_JOURNAL_SECTOR: u64 = 65536;
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS issuer_activation (
+    singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+    epoch INTEGER NOT NULL CHECK (epoch>0),
+    policy BLOB NOT NULL CHECK (length(policy)=32),
+    reserve_bytes INTEGER NOT NULL CHECK (reserve_bytes>0),
+    byte_limit INTEGER NOT NULL CHECK (byte_limit>0)
+) STRICT;
+CREATE TABLE IF NOT EXISTS issuer_scope (
+    epoch INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    row_limit INTEGER NOT NULL CHECK (row_limit>0),
+    byte_limit INTEGER NOT NULL CHECK (byte_limit>0),
+    frontier INTEGER NOT NULL DEFAULT 0 CHECK (frontier>=0),
+    used_bytes INTEGER NOT NULL DEFAULT 0 CHECK (used_bytes>=0),
+    PRIMARY KEY(epoch, name)
+) STRICT;
+CREATE TABLE IF NOT EXISTS issuer_principal (
+    epoch INTEGER NOT NULL,
+    principal TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    generation INTEGER NOT NULL CHECK (generation>0),
+    credential_sha256 BLOB NOT NULL CHECK (length(credential_sha256)=32),
+    active INTEGER NOT NULL CHECK (active IN (0,1)),
+    can_submit INTEGER NOT NULL CHECK (can_submit IN (0,1)),
+    can_disclose INTEGER NOT NULL CHECK (can_disclose IN (0,1)),
+    PRIMARY KEY(epoch, principal)
+) STRICT;
+CREATE TABLE IF NOT EXISTS issuer_revision (
+    epoch INTEGER NOT NULL,
+    scope TEXT NOT NULL,
+    ordinal INTEGER NOT NULL CHECK (ordinal>0),
+    principal TEXT NOT NULL,
+    command_id TEXT NOT NULL,
+    request_sha256 BLOB NOT NULL CHECK (length(request_sha256)=32),
+    revision_sha256 BLOB NOT NULL CHECK (length(revision_sha256)=32),
+    object_id TEXT NOT NULL,
+    body BLOB NOT NULL,
+    receipt TEXT NOT NULL,
+    PRIMARY KEY(epoch, scope, ordinal),
+    UNIQUE(epoch, scope, principal, command_id),
+    UNIQUE(epoch, scope, revision_sha256)
+) STRICT;";
+
+#[derive(PartialEq, Eq)]
+struct Activation {
+    epoch: u64,
+    policy: Vec<u8>,
+    reserve: u64,
+    aggregate: u64,
+}
+fn activation(tx: &Transaction<'_>) -> Result<Option<Activation>, String> {
+    tx.query_row(
+        "SELECT epoch,policy,reserve_bytes,byte_limit FROM issuer_activation WHERE singleton=1",
+        [],
+        |row| {
+            Ok(Activation {
+                epoch: row.get(0)?,
+                policy: row.get(1)?,
+                reserve: row.get(2)?,
+                aggregate: row.get(3)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(err)
+}
+
+/// Count the staged database and conservatively charge a rollback journal
+/// containing every database page. Charge at most one maximum-size SQLite
+/// journal-sector header and the page number/checksum for each database page.
+/// The existing PERSIST journal or non-database files can occupy more space.
+fn has_reserved_room(
+    tx: &Transaction<'_>,
+    directory: &Path,
+    quota: u64,
+    reserve: u64,
+) -> Result<(), String> {
+    let page_count: u64 = tx
+        .pragma_query_value(None, "page_count", |r| r.get(0))
+        .map_err(err)?;
+    let page_size: u64 = tx
+        .pragma_query_value(None, "page_size", |r| r.get(0))
+        .map_err(err)?;
+    let mut database = page_count.saturating_mul(page_size);
+    let mut journal = page_count
+        .saturating_mul(page_size.saturating_add(MAX_JOURNAL_SECTOR + 8))
+        .saturating_add(MAX_JOURNAL_SECTOR);
+    let mut other = 0u64;
+    for entry in fs::read_dir(directory).map_err(err)? {
+        let entry = entry.map_err(err)?;
+        let meta = entry.metadata().map_err(err)?;
+        if !meta.is_file() {
+            return Err("unexpected canonical state entry".into());
+        }
+        match entry.file_name().to_str() {
+            Some("canonical.sqlite") => database = database.max(meta.len()),
+            Some("canonical.sqlite-journal") => journal = journal.max(meta.len()),
+            _ => other = other.saturating_add(meta.len()),
+        }
+    }
+    if database
+        .saturating_add(journal)
+        .saturating_add(other)
+        .saturating_add(reserve)
+        > quota
+    {
+        return Err("issuer refused to consume canonical storage reserve".into());
+    }
+    Ok(())
+}
+
+impl Ledger {
+    /// First profile keeps issuer epoch, policy and scope limits fixed, though
+    /// the operator can rotate, regrant or remove principals at receiver open.
+    pub(crate) fn provision_issuer(
+        &mut self,
+        provision: &IssuerProvision,
+        principals: &[ProvisionedPrincipal],
+    ) -> Result<(), String> {
+        if self.engine.is_some()
+            || provision.physical_reserve_bytes < RESERVE
+            || provision.physical_reserve_bytes >= self.quota
+            || provision.aggregate_bytes == 0
+            || provision.aggregate_bytes > self.quota - provision.physical_reserve_bytes
+            || !(1..=i64::MAX as u64).contains(&provision.restore_epoch)
+            || provision.policy_sha256 == [0; 32]
+        {
+            return Err("unsupported canonical issuer provision".into());
+        }
+        let requested = Activation {
+            epoch: provision.restore_epoch,
+            policy: provision.policy_sha256.to_vec(),
+            reserve: provision.physical_reserve_bytes,
+            aggregate: provision.aggregate_bytes,
+        };
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(err)?;
+        tx.execute_batch(SCHEMA).map_err(err)?;
+        match activation(&tx)? {
+            Some(active) if active != requested => {
+                return Err("issuer activation policy, limits or epoch changed".into());
+            }
+            Some(_) => {}
+            None => {
+                tx.execute(
+                    "INSERT INTO issuer_activation VALUES (1,?1,?2,?3,?4)",
+                    params![
+                        requested.epoch,
+                        requested.policy,
+                        requested.reserve,
+                        requested.aggregate
+                    ],
+                )
+                .map_err(err)?;
+            }
+        }
+        for scope in &provision.scopes {
+            if scope.max_bytes == 0 || scope.max_bytes > requested.aggregate || scope.max_rows == 0
+            {
+                return Err("invalid issuer scope capacity".into());
+            }
+            let old: Option<(String, u32, u64)> = tx.query_row(
+                "SELECT origin,row_limit,byte_limit FROM issuer_scope WHERE epoch=?1 AND name=?2",
+                params![requested.epoch, scope.name],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).optional().map_err(err)?;
+            if let Some((origin, rows, bytes)) = old {
+                if origin != scope.allowed_origin
+                    || rows != scope.max_rows
+                    || bytes != scope.max_bytes
+                {
+                    return Err("issuer scope provision changed".into());
+                }
+            } else {
+                tx.execute(
+                    "INSERT INTO issuer_scope (epoch,name,origin,row_limit,byte_limit) VALUES (?1,?2,?3,?4,?5)",
+                    params![requested.epoch, scope.name, scope.allowed_origin, scope.max_rows, scope.max_bytes],
+                ).map_err(err)?;
+            }
+        }
+        let configured: BTreeSet<_> = principals
+            .iter()
+            .map(|p| p.binding.principal.as_str())
+            .collect();
+        let mut prior = tx.prepare("SELECT principal FROM issuer_principal WHERE epoch=?1 AND active=1 ORDER BY principal LIMIT 129").map_err(err)?;
+        let active = prior
+            .query_map([requested.epoch], |row| row.get::<_, String>(0))
+            .map_err(err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(err)?;
+        drop(prior);
+        if active.len() as u64 > MAX_PERSISTED_PRINCIPALS {
+            return Err("issuer principal retention limit".into());
+        }
+        for principal in active {
+            if !configured.contains(principal.as_str()) {
+                tx.execute(
+                    "UPDATE issuer_principal SET active=0 WHERE epoch=?1 AND principal=?2",
+                    params![requested.epoch, principal],
+                )
+                .map_err(err)?;
+            }
+        }
+        for principal in principals {
+            provision_principal(&tx, requested.epoch, principal)?;
+        }
+        let scope_count: u64 = tx
+            .query_row("SELECT count(*) FROM issuer_scope", [], |r| r.get(0))
+            .map_err(err)?;
+        let principal_count: u64 = tx
+            .query_row("SELECT count(*) FROM issuer_principal", [], |r| r.get(0))
+            .map_err(err)?;
+        if scope_count > MAX_PERSISTED_SCOPES || principal_count > MAX_PERSISTED_PRINCIPALS {
+            return Err("issuer provision retention limit".into());
+        }
+        has_reserved_room(&tx, &self.dir, self.quota, requested.reserve)?;
+        tx.commit().map_err(err)
+    }
+
+    pub(crate) fn issue_corpus_revision(
+        &mut self,
+        peer: &Binding,
+        request: &Request,
+    ) -> Result<Receipt, String> {
+        if self.engine.is_some() || self.authority != peer.receiver {
+            return Err("issuer request denied".into());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(err)?;
+        let active = activation(&tx)?
+            .filter(|a| a.epoch == peer.restore_epoch)
+            .ok_or("issuer request denied")?;
+        let grant = current_grant(&tx, peer)?.ok_or("issuer request denied")?;
+        let scope = tx.query_row(
+            "SELECT origin,row_limit,byte_limit,frontier,used_bytes FROM issuer_scope WHERE epoch=?1 AND name=?2",
+            params![active.epoch, peer.scope],
+            |row| Ok(Scope {
+                origin: row.get(0)?, row_limit: row.get(1)?, byte_limit: row.get(2)?,
+                frontier: row.get(3)?, used_bytes: row.get(4)?,
+            }),
+        ).optional().map_err(err)?.ok_or("issuer request denied")?;
+        let mut previous = None;
+        let decision = issuer::decide(peer, &grant, request, scope.frontier, |key| {
+            let found: Option<(Vec<u8>, u64, String)> = tx
+                .query_row(
+                    "SELECT request_sha256,ordinal,receipt FROM issuer_revision
+                 WHERE epoch=?1 AND scope=?2 AND principal=?3 AND command_id=?4",
+                    params![key.restore_epoch, key.scope, key.principal, key.command_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(|_| issuer::Error::ReceiptUnavailable)?;
+            found
+                .map(|(digest, ordinal, receipt)| {
+                    previous = Some(receipt);
+                    Ok(Prior {
+                        request_digest: digest
+                            .try_into()
+                            .map_err(|_| issuer::Error::InconsistentReceipt)?,
+                        ordinal,
+                    })
+                })
+                .transpose()
+        })
+        .map_err(issuer_error)?;
+        let (command_sha256, ordinal) = match decision {
+            Decision::Replay(prior) => {
+                let saved = previous.ok_or("issuer receipt unavailable")?;
+                let receipt: Receipt =
+                    serde_json::from_str(&saved).map_err(|_| "issuer receipt unavailable")?;
+                let revision_sha256: [u8; 32] = Sha256::digest(&request.revision_bytes).into();
+                if receipt.ordinal != prior.ordinal
+                    || receipt.receiver != peer.receiver
+                    || receipt.scope != peer.scope
+                    || receipt.restore_epoch != active.epoch
+                    || receipt.principal != peer.principal
+                    || receipt.command_id != request.command_id
+                    || receipt.source != request.source
+                    || receipt.revision_sha256 != revision_sha256
+                    || receipt.policy_sha256.as_slice() != active.policy.as_slice()
+                {
+                    return Err("issuer receipt mismatch".into());
+                }
+                return Ok(receipt);
+            }
+            Decision::Commit {
+                request_digest,
+                ordinal,
+            } => (request_digest, ordinal),
+        };
+        if ordinal > u64::from(scope.row_limit)
+            || request.revision_bytes.len() as u64
+                > scope.byte_limit.saturating_sub(scope.used_bytes)
+        {
+            return Err("issuer scope capacity exhausted".into());
+        }
+        let revision = fabric_corpus::portable::decode_revision(&request.revision_bytes)
+            .map_err(|_| "invalid issuer revision")?;
+        verify_source(&tx, &scope, request, &revision)?;
+        validate_parents(&tx, active.epoch, &peer.scope, &revision)?;
+        let receipt = Receipt {
+            receiver: peer.receiver.clone(),
+            scope: peer.scope.clone(),
+            restore_epoch: active.epoch,
+            principal: peer.principal.clone(),
+            command_id: request.command_id.clone(),
+            ordinal,
+            revision_sha256: Sha256::digest(&request.revision_bytes).into(),
+            policy_sha256: active
+                .policy
+                .try_into()
+                .map_err(|_| "issuer policy identity mismatch")?,
+            source: request.source.clone(),
+        };
+        let payload = serde_json::to_string(&receipt).map_err(err)?;
+        let used = (request.revision_bytes.len() + payload.len()) as u64;
+        let total: u64 = tx
+            .query_row(
+                "SELECT coalesce(sum(used_bytes),0) FROM issuer_scope WHERE epoch=?1",
+                [active.epoch],
+                |r| r.get(0),
+            )
+            .map_err(err)?;
+        if used > scope.byte_limit.saturating_sub(scope.used_bytes)
+            || used > active.aggregate.saturating_sub(total)
+        {
+            return Err("issuer storage capacity exhausted".into());
+        }
+        tx.execute(
+            "INSERT INTO issuer_revision VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                active.epoch,
+                peer.scope,
+                ordinal,
+                peer.principal,
+                request.command_id,
+                command_sha256.as_slice(),
+                receipt.revision_sha256.as_slice(),
+                revision.object_id,
+                request.revision_bytes,
+                payload
+            ],
+        )
+        .map_err(err)?;
+        let updated = tx.execute(
+            "UPDATE issuer_scope SET frontier=?1,used_bytes=used_bytes+?2 WHERE epoch=?3 AND name=?4 AND frontier=?5",
+            params![ordinal, used, active.epoch, peer.scope, scope.frontier],
+        ).map_err(err)?;
+        if updated != 1 {
+            return Err("stale issuer frontier".into());
+        }
+        has_reserved_room(&tx, &self.dir, self.quota, active.reserve)?;
+        tx.commit().map_err(err)?;
+        Ok(receipt)
+    }
+}
+
+fn provision_principal(
+    tx: &Transaction<'_>,
+    epoch: u64,
+    principal: &ProvisionedPrincipal,
+) -> Result<(), String> {
+    let b = &principal.binding;
+    if b.restore_epoch != epoch || !(1..=i64::MAX as u64).contains(&b.credential_generation) {
+        return Err("invalid issuer credential generation".into());
+    }
+    let old: Option<(String, u64, Vec<u8>, bool, bool, bool)> = tx
+        .query_row(
+            "SELECT scope,generation,credential_sha256,active,can_submit,can_disclose
+         FROM issuer_principal WHERE epoch=?1 AND principal=?2",
+            params![epoch, b.principal],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(err)?;
+    if let Some((scope, generation, digest, active, submit, disclose)) = old {
+        if scope != b.scope || b.credential_generation < generation {
+            return Err("issuer principal scope or generation moved backward".into());
+        }
+        if generation == b.credential_generation {
+            if !active
+                || digest != principal.credential_sha256
+                || submit != principal.can_submit_corpus
+                || disclose != principal.disclose_receipts
+            {
+                return Err("issuer principal change requires new generation".into());
+            }
+            return Ok(());
+        }
+        if digest == principal.credential_sha256 {
+            return Err("issuer credential rotation requires a distinct credential".into());
+        }
+    }
+    tx.execute(
+        "INSERT INTO issuer_principal VALUES (?1,?2,?3,?4,?5,1,?6,?7)
+         ON CONFLICT(epoch,principal) DO UPDATE SET generation=excluded.generation,
+         credential_sha256=excluded.credential_sha256,active=1,
+         can_submit=excluded.can_submit,can_disclose=excluded.can_disclose",
+        params![
+            epoch,
+            b.principal,
+            b.scope,
+            b.credential_generation,
+            principal.credential_sha256.as_slice(),
+            principal.can_submit_corpus,
+            principal.disclose_receipts
+        ],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+
+fn current_grant(tx: &Transaction<'_>, peer: &Binding) -> Result<Option<Grant>, String> {
+    tx.query_row(
+        "SELECT p.scope,p.generation,p.active,p.can_submit,p.can_disclose,m.value
+         FROM issuer_principal AS p JOIN meta AS m ON m.key='authority'
+         WHERE p.epoch=?1 AND p.principal=?2 AND p.active=1 AND p.scope=?3 AND p.generation=?4",
+        params![
+            peer.restore_epoch,
+            peer.principal,
+            peer.scope,
+            peer.credential_generation
+        ],
+        |r| {
+            Ok(Grant {
+                binding: Binding {
+                    receiver: r.get(5)?,
+                    scope: r.get(0)?,
+                    restore_epoch: peer.restore_epoch,
+                    principal: peer.principal.clone(),
+                    credential_generation: r.get(1)?,
+                },
+                active: r.get(2)?,
+                corpus_revision: r.get(3)?,
+                disclose_receipts: r.get(4)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(err)
+}
+
+struct Scope {
+    origin: String,
+    row_limit: u32,
+    byte_limit: u64,
+    frontier: u64,
+    used_bytes: u64,
+}
+
+fn verify_source(
+    tx: &Transaction<'_>,
+    scope: &Scope,
+    request: &Request,
+    revision: &RevisionBody,
+) -> Result<(), String> {
+    if request.source.origin != scope.origin {
+        return Err("issuer source unavailable".into());
+    }
+    let original: Option<(Vec<u8>, String)> = tx
+        .query_row(
+            "SELECT raw,raw_hash FROM records WHERE published=1 AND origin=?1 AND source_id=?2
+         AND raw_len BETWEEN 1 AND ?3 AND length(raw)=raw_len",
+            params![
+                scope.origin,
+                request.source.source_id,
+                observation::MAX_FRAME
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(err)?;
+    let (original, stored_hash) = original.ok_or("issuer source unavailable")?;
+    let digest: [u8; 32] = Sha256::digest(&original).into();
+    if digest != request.source.sha256 || super::digest(&original) != stored_hash {
+        return Err("issuer source unavailable".into());
+    }
+    let identity = format!("{}:{}", scope.origin, request.source.source_id);
+    let mut retained = false;
+    for claim in &revision.sources {
+        if let SourceClaim::Captured {
+            capture_id,
+            artifact_sha256,
+            ..
+        } = claim
+        {
+            if *artifact_sha256 != digest || capture_id != &identity {
+                return Err("issuer captured source mismatch".into());
+            }
+            retained = true;
+        }
+    }
+    if !retained {
+        return Err("issuer revision requires a retained original".into());
+    }
+    Ok(())
+}
+
+fn validate_parents(
+    tx: &Transaction<'_>,
+    epoch: u64,
+    scope: &str,
+    revision: &RevisionBody,
+) -> Result<(), String> {
+    if revision.parents.len() > MAX_PARENTS {
+        return Err("issuer parent limit".into());
+    }
+    let mut statement = tx.prepare_cached("SELECT object_id FROM issuer_revision WHERE epoch=?1 AND scope=?2 AND revision_sha256=?3").map_err(err)?;
+    let mut objects = BTreeMap::new();
+    for parent in &revision.parents {
+        let object: Option<String> = statement
+            .query_row(params![epoch, scope, parent.as_slice()], |r| r.get(0))
+            .optional()
+            .map_err(err)?;
+        if let Some(object) = object {
+            objects.insert(*parent, object);
+        }
+    }
+    revision
+        .validate_parents(|parent| objects.get(parent).map(String::as_str))
+        .map_err(|_| "issuer revision parent refused".into())
+}
+
+fn issuer_error(error: issuer::Error) -> String {
+    match error {
+        issuer::Error::Denied => "issuer request denied",
+        issuer::Error::Invalid => "invalid issuer request",
+        issuer::Error::Conflict => "issuer command conflict",
+        issuer::Error::StaleFrontier => "stale issuer frontier",
+        issuer::Error::Overflow => "issuer frontier exhausted",
+        issuer::Error::ReceiptUnavailable | issuer::Error::InconsistentReceipt => {
+            "issuer receipt unavailable"
+        }
+    }
+    .into()
+}

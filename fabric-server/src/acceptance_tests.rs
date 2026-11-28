@@ -2253,3 +2253,229 @@ fn alert_inbox_real_serve_config_and_cli_process() {
         );
     }
 }
+
+#[test]
+fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt() {
+    use crate::issuer_config::{IssuerPrincipal, IssuerProvision, IssuerScope};
+    use fabric_corpus::{Kind, RevisionBody, SourceClaim};
+    use fabric_evidence::issuer::{Request as Issue, RetainedSource};
+    use std::collections::BTreeSet;
+
+    const ISSUER: &str = "separate-corpus-issuer-test-key";
+    const ROTATED: &str = "rotated-corpus-issuer-test-key";
+    let scratch = std::env::var_os("TMPDIR").map(PathBuf::from).unwrap();
+    let root = tempfile::tempdir_in(scratch).unwrap();
+    let config = config(root.path());
+    let credential = root.path().join("issuer");
+    fs::write(&credential, ISSUER).unwrap();
+    fs::set_permissions(&credential, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut profile = IssuerProvision {
+        restore_epoch: 1,
+        policy_sha256: [0x38; 32],
+        physical_reserve_bytes: 1 << 20,
+        aggregate_bytes: 1 << 18,
+        scopes: vec![IssuerScope {
+            name: "research".into(),
+            allowed_origin: "origin".into(),
+            max_bytes: 1 << 16,
+            max_rows: 3,
+            principals: vec![IssuerPrincipal {
+                name: "reviewer".into(),
+                credential_generation: 1,
+                credential_file: credential.clone(),
+                can_submit_corpus: true,
+                disclose_receipts: true,
+            }],
+        }],
+    };
+    let mut aliased = profile.clone();
+    aliased.scopes[0].principals[0].credential_file = config.reader_credential_file.clone();
+    assert!(Server::open_with_issuer(config.clone(), aliased).is_err());
+
+    let start_issuer = |profile: &IssuerProvision| {
+        let server = Server::open_with_issuer(config.clone(), profile.clone()).unwrap();
+        let address = server.address();
+        let stop = server.stop_handle();
+        let ledger = server.ledger.clone();
+        let task = thread::spawn(move || server.serve().unwrap());
+        (address, stop, ledger, task)
+    };
+    let (address, stop, ledger, task) = start_issuer(&profile);
+    let authority = match exchange(&address, READER, &Request::Progress) {
+        Response::Progress { authority, .. } => authority,
+        other => panic!("unexpected progress: {other:?}"),
+    };
+    let source = proposal(1, 'f');
+    let source_sha256: [u8; 32] = Sha256::digest(source.as_bytes()).into();
+    let ingest = Request::Ingest {
+        origin: "origin".into(),
+        records: vec![ForwardRecord {
+            source_id: 1,
+            raw: source,
+        }],
+    };
+    assert!(matches!(
+        exchange(&address, NODE, &ingest),
+        Response::Committed { through: 1, .. }
+    ));
+
+    let revision = |text: &str, parents: BTreeSet<[u8; 32]>| RevisionBody {
+        object_id: "investigation".into(),
+        kind: Kind::Observation,
+        text: text.into(),
+        parents,
+        sources: vec![SourceClaim::Captured {
+            capture_id: "origin:1".into(),
+            artifact_sha256: source_sha256,
+            locator: "fabric:origin/1".into(),
+            parser: "canonical-json-v3".into(),
+        }],
+        extensions: BTreeMap::new(),
+    };
+    let command = |id: &str, frontier, body: &RevisionBody| Issue {
+        receiver: authority.clone(),
+        scope: "research".into(),
+        restore_epoch: 1,
+        command_id: id.into(),
+        expected_frontier: frontier,
+        revision_bytes: body.canonical_bytes().unwrap(),
+        source: RetainedSource {
+            origin: "origin".into(),
+            source_id: 1,
+            sha256: source_sha256,
+        },
+    };
+    let submit = |addr: &str, token, request| {
+        exchange(addr, token, &Request::IssueCorpusRevision { request })
+    };
+    let body = revision("initial", BTreeSet::new());
+    let first = command("initial", 0, &body);
+    for credential in [READER, NODE, WRITER] {
+        assert!(matches!(
+            submit(&address, credential, first.clone()),
+            Response::Error { .. }
+        ));
+    }
+    assert!(matches!(
+        exchange(&address, ISSUER, &Request::Progress),
+        Response::Error { .. }
+    ));
+    let mut forged = first.clone();
+    forged.source.sha256[0] ^= 1;
+    assert!(matches!(
+        submit(&address, ISSUER, forged),
+        Response::Error { .. }
+    ));
+    let mut absent = first.clone();
+    absent.source.source_id += 9;
+    assert!(matches!(
+        submit(&address, ISSUER, absent),
+        Response::Error { .. }
+    ));
+    let mut other_scope = first.clone();
+    other_scope.scope = "elsewhere".into();
+    assert!(matches!(
+        submit(&address, ISSUER, other_scope),
+        Response::Error { .. }
+    ));
+    let wrong_parent = command(
+        "parent",
+        0,
+        &revision("wrong parent", BTreeSet::from([[0x09; 32]])),
+    );
+    assert!(matches!(
+        submit(&address, ISSUER, wrong_parent),
+        Response::Error { .. }
+    ));
+    let saved = match submit(&address, ISSUER, first.clone()) {
+        Response::CorpusRevisionIssued { receipt } => receipt,
+        other => panic!("expected original receipt: {other:?}"),
+    };
+    assert_eq!(saved.ordinal, 1);
+    assert_eq!(saved.revision_sha256, body.digest().unwrap());
+    assert_eq!(saved.source.sha256, source_sha256);
+    assert_eq!(saved.policy_sha256, profile.policy_sha256);
+
+    let barrier = Arc::new(Barrier::new(3));
+    let mut candidates = Vec::new();
+    for id in ["left", "right"] {
+        let barrier = barrier.clone();
+        let candidate = command(
+            id,
+            1,
+            &revision(id, BTreeSet::from([saved.revision_sha256])),
+        );
+        let address = address.clone();
+        candidates.push(thread::spawn(move || {
+            barrier.wait();
+            submit(&address, ISSUER, candidate)
+        }));
+    }
+    barrier.wait();
+    let mut accepted = 0;
+    let mut refused = 0;
+    for candidate in candidates {
+        match candidate.join().unwrap() {
+            Response::CorpusRevisionIssued { receipt } if receipt.ordinal == 2 => accepted += 1,
+            Response::Error { error } if error == "stale issuer frontier" => refused += 1,
+            other => panic!("unexpected concurrent result: {other:?}"),
+        }
+    }
+    assert_eq!((accepted, refused), (1, 1));
+
+    let obstacle = config.storage.join("quota-fixture");
+    let file = fs::File::create(&obstacle).unwrap();
+    file.set_len(config.quota_bytes - 512 * 1024).unwrap();
+    let third = command(
+        "third",
+        2,
+        &revision("third", BTreeSet::from([saved.revision_sha256])),
+    );
+    assert!(
+        matches!(submit(&address, ISSUER, third.clone()), Response::Error { error }
+        if error == "issuer refused to consume canonical storage reserve")
+    );
+    fs::remove_file(obstacle).unwrap();
+    assert!(
+        matches!(submit(&address, ISSUER, third), Response::CorpusRevisionIssued { receipt } if receipt.ordinal == 3)
+    );
+
+    let mut revoked = profile.clone();
+    revoked.scopes[0].principals.clear();
+    ledger
+        .lock()
+        .unwrap()
+        .provision_issuer(&revoked, &[])
+        .unwrap();
+    let mut changed = first.clone();
+    changed.revision_bytes.push(0);
+    let mut missing = first.clone();
+    missing.command_id = "never-issued".into();
+    for probe in [first.clone(), changed, missing] {
+        assert!(
+            matches!(submit(&address, ISSUER, probe), Response::Error { error } if error == "issuer request denied")
+        );
+    }
+    stop.store(true, Ordering::SeqCst);
+    task.join().unwrap();
+    drop(ledger);
+
+    let old = Server::open_with_issuer(config.clone(), profile.clone());
+    assert!(
+        old.is_err(),
+        "revoked credential generation must stay revoked after restart"
+    );
+    profile.scopes[0].principals[0].credential_generation = 2;
+    fs::write(&credential, ROTATED).unwrap();
+    let (address, stop, ledger, task) = start_issuer(&profile);
+    assert!(
+        matches!(submit(&address, ROTATED, first), Response::CorpusRevisionIssued { receipt } if receipt == saved)
+    );
+    let fourth = command("fourth", 3, &revision("fourth", BTreeSet::new()));
+    assert!(
+        matches!(submit(&address, ROTATED, fourth), Response::Error { error } if error == "issuer scope capacity exhausted")
+    );
+    stop.store(true, Ordering::SeqCst);
+    task.join().unwrap();
+    drop(ledger);
+}

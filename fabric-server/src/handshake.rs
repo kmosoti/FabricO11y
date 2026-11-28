@@ -24,6 +24,7 @@ pub(crate) struct HandshakeAuth {
     pub writers: BTreeMap<String, String>,
     pub writer_bindings: BTreeMap<String, WriterBinding>,
     pub alerts: BTreeMap<String, (String, String)>,
+    pub issuers: BTreeMap<String, (String, fabric_evidence::issuer::Binding)>,
     pub authority: String,
 }
 
@@ -33,6 +34,7 @@ impl HandshakeAuth {
             .chain(self.nodes.values().map(String::as_str))
             .chain(self.writers.values().map(String::as_str))
             .chain(self.alerts.values().map(|(_, secret)| secret.as_str()))
+            .chain(self.issuers.values().map(|(secret, _)| secret.as_str()))
     }
 
     pub(crate) fn verify_proof(
@@ -75,6 +77,15 @@ impl HandshakeAuth {
                 });
             }
         }
+        for (secret, binding) in self.issuers.values() {
+            if verify_client_proof(secret, client_nonce, server_nonce, proof) {
+                return Some(ProofPeer {
+                    scope: CredentialScope::Issuer(binding.clone()),
+                    secret: secret.clone(),
+                    authority: self.authority.clone(),
+                });
+            }
+        }
         None
     }
 }
@@ -92,6 +103,7 @@ enum CredentialScope {
     Node(String),
     Writer(WriterBinding),
     Alert(String, String),
+    Issuer(fabric_evidence::issuer::Binding),
 }
 
 // A handshake proof alone is not a grant for the request body.
@@ -137,23 +149,31 @@ impl AuthenticatedGrant {
     }
     pub(crate) fn node(&self) -> Option<&str> {
         match &self.scope {
-            CredentialScope::Reader | CredentialScope::Writer(_) | CredentialScope::Alert(_, _) => {
-                None
-            }
+            CredentialScope::Reader
+            | CredentialScope::Writer(_)
+            | CredentialScope::Alert(_, _)
+            | CredentialScope::Issuer(_) => None,
             CredentialScope::Node(origin) => Some(origin),
         }
     }
     pub(crate) fn writer(&self) -> Option<&WriterBinding> {
         match &self.scope {
             CredentialScope::Writer(writer) => Some(writer),
-            CredentialScope::Reader | CredentialScope::Node(_) | CredentialScope::Alert(_, _) => {
-                None
-            }
+            CredentialScope::Reader
+            | CredentialScope::Node(_)
+            | CredentialScope::Alert(_, _)
+            | CredentialScope::Issuer(_) => None,
         }
     }
     pub(crate) fn alert(&self) -> Option<(&str, &str)> {
         match &self.scope {
             CredentialScope::Alert(principal, provision) => Some((principal, provision)),
+            _ => None,
+        }
+    }
+    pub(crate) fn issuer(&self) -> Option<&fabric_evidence::issuer::Binding> {
+        match &self.scope {
+            CredentialScope::Issuer(binding) => Some(binding),
             _ => None,
         }
     }
@@ -370,5 +390,40 @@ fn run_reactor(
     }
     while let Some(_left) = active.pop() {
         inflight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(test)]
+mod issuer_tests {
+    use super::*;
+    #[test]
+    fn issuer_grant_requires_proof_and_request_mac() {
+        let binding = fabric_evidence::issuer::Binding {
+            receiver: "receiver".into(),
+            scope: "scope".into(),
+            restore_epoch: 1,
+            principal: "issuer".into(),
+            credential_generation: 1,
+        };
+        let key = "issuer-private-credential";
+        let auth = HandshakeAuth {
+            reader: "reader-private-credential".into(),
+            nodes: BTreeMap::new(),
+            writers: BTreeMap::new(),
+            writer_bindings: BTreeMap::new(),
+            alerts: BTreeMap::new(),
+            issuers: BTreeMap::from([("issuer".into(), (key.into(), binding.clone()))]),
+            authority: "receiver".into(),
+        };
+        let (client, server, body) = ("client-nonce", "server-nonce", b"request".as_slice());
+        let proof = fabric::canonical::build_client_proof(key, client, server, body);
+        let peer = auth.verify_proof(client, server, &proof.proof).unwrap();
+        assert!(peer.verify_request(client, server, body, "wrong").is_err());
+        let peer = auth.verify_proof(client, server, &proof.proof).unwrap();
+        let mac = proof.request_mac;
+        let grant = peer.verify_request(client, server, body, &mac).unwrap();
+        assert_eq!(grant.issuer(), Some(&binding));
+        assert!(!grant.is_reader());
+        assert!(grant.node().is_none() && grant.writer().is_none());
     }
 }

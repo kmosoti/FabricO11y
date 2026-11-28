@@ -5,6 +5,8 @@ use fabric::{
     canonical::{CanonicalRow, ForwardRecord, MAX_BATCH, MAX_BATCH_BYTES},
     observation::{self, Identity},
 };
+mod issuer;
+
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::{

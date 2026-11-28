@@ -1574,6 +1574,8 @@ dependencies = [
  "chrono",
  "fabric",
  "fabric-alert",
+ "fabric-corpus",
+ "fabric-evidence",
  "fabric-ops",
  "fabric-query",
  "hmac",
