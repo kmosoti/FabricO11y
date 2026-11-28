@@ -20,6 +20,7 @@ pub struct Grant {
     pub active: bool,
     pub submit_corpus: bool,
     pub freeze_snapshot: bool,
+    pub write_review: bool,
     pub disclose_receipts: bool,
 }
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -29,6 +30,7 @@ pub enum RecordKind {
     Relation,
     Attestation,
     FrozenSnapshot,
+    ReviewContribution,
 }
 impl RecordKind {
     pub fn tag(self) -> u8 {
@@ -37,6 +39,7 @@ impl RecordKind {
             Self::Relation => 2,
             Self::Attestation => 3,
             Self::FrozenSnapshot => 5,
+            Self::ReviewContribution => 6,
         }
     }
 }
@@ -256,7 +259,10 @@ pub fn decide(
     if !grant.active
         || !match request.kind {
             RecordKind::FrozenSnapshot => grant.freeze_snapshot,
-            _ => grant.submit_corpus,
+            RecordKind::ReviewContribution => grant.write_review,
+            RecordKind::Revision | RecordKind::Relation | RecordKind::Attestation => {
+                grant.submit_corpus
+            }
         }
         || !grant.disclose_receipts
         || peer != &grant.binding
@@ -338,6 +344,7 @@ mod tests {
             active: true,
             submit_corpus: true,
             freeze_snapshot: false,
+            write_review: false,
             disclose_receipts: true,
         }
     }

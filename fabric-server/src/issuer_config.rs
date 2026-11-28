@@ -25,6 +25,7 @@ pub struct IssuerPrincipal {
     pub credential_file: PathBuf,
     pub can_submit_corpus: bool,
     pub can_freeze_snapshot: bool,
+    pub review_author: Option<IssuerReviewAuthor>,
     pub disclose_receipts: bool,
 }
 #[derive(Clone, Debug)]
@@ -33,6 +34,7 @@ pub(crate) struct ProvisionedPrincipal {
     pub credential_sha256: [u8; 32],
     pub can_submit_corpus: bool,
     pub can_freeze_snapshot: bool,
+    pub review_author: Option<IssuerReviewAuthor>,
     pub disclose_receipts: bool,
 }
 
@@ -47,4 +49,11 @@ pub struct IssuerRoster {
     pub version: u64,
     pub cases: Vec<String>,
     pub definition: fabric_evidence::durable_snapshot::Definition,
+}
+
+/// Stable actor and team attribution assigned by the scope owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IssuerReviewAuthor {
+    pub actor: [u8; 32],
+    pub team: [u8; 32],
 }

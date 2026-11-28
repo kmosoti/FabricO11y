@@ -2320,6 +2320,7 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
                     credential_file: credential.clone(),
                     can_submit_corpus: true,
                     can_freeze_snapshot: false,
+                    review_author: None,
                     disclose_receipts: true,
                 }],
             },
@@ -2334,6 +2335,7 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
                     credential_file: roster_credential.clone(),
                     can_submit_corpus: false,
                     can_freeze_snapshot: false,
+                    review_author: None,
                     disclose_receipts: true,
                 }],
             },
@@ -2692,7 +2694,13 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
 
 #[test]
 fn issued_frozen_snapshot_preserves_eight_case_cutoffs_after_reopen() {
-    use crate::issuer_config::{IssuerPrincipal, IssuerProvision, IssuerRoster, IssuerScope};
+    use crate::issuer_config::{
+        IssuerPrincipal, IssuerProvision, IssuerReviewAuthor, IssuerRoster, IssuerScope,
+    };
+    use fabric_colloquium::{
+        ActorId, Contribution, ContributionId, Kind, PrincipalId, TeamId,
+        portable::{decode_contribution, encode_contribution},
+    };
     use fabric_evidence::{
         ApplicationResult, ReportScope,
         durable_snapshot::{
@@ -2714,10 +2722,16 @@ fn issued_frozen_snapshot_preserves_eight_case_cutoffs_after_reopen() {
 
     const FREEZE: &str = "separate-snapshot-freeze-test-key";
     const CORPUS: &str = "separate-snapshot-corpus-test-key";
+    const ALPHA_REVIEW: &str = "separate-team-alpha-review-test-key";
+    const BETA_REVIEW: &str = "separate-team-beta-review-test-key";
     let scratch = std::env::var_os("TMPDIR").map(PathBuf::from).unwrap();
     let root = tempfile::tempdir_in(scratch).unwrap();
     let config = config(root.path());
-    let grant = |name: &str, token: &str, corpus: bool| {
+    let grant = |name: &str,
+                 token: &str,
+                 corpus: bool,
+                 freeze: bool,
+                 review_author: Option<IssuerReviewAuthor>| {
         let path = root.path().join(name);
         fs::write(&path, token).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -2726,7 +2740,8 @@ fn issued_frozen_snapshot_preserves_eight_case_cutoffs_after_reopen() {
             credential_generation: 1,
             credential_file: path,
             can_submit_corpus: corpus,
-            can_freeze_snapshot: !corpus,
+            can_freeze_snapshot: freeze,
+            review_author,
             disclose_receipts: true,
         }
     };
@@ -2751,8 +2766,28 @@ fn issued_frozen_snapshot_preserves_eight_case_cutoffs_after_reopen() {
             max_bytes: 1 << 17,
             max_rows: 8,
             principals: vec![
-                grant("freezer", FREEZE, false),
-                grant("submitter", CORPUS, true),
+                grant("freezer", FREEZE, false, true, None),
+                grant("submitter", CORPUS, true, false, None),
+                grant(
+                    "alpha-review",
+                    ALPHA_REVIEW,
+                    false,
+                    false,
+                    Some(IssuerReviewAuthor {
+                        actor: [21; 32],
+                        team: [41; 32],
+                    }),
+                ),
+                grant(
+                    "beta-review",
+                    BETA_REVIEW,
+                    false,
+                    false,
+                    Some(IssuerReviewAuthor {
+                        actor: [22; 32],
+                        team: [42; 32],
+                    }),
+                ),
             ],
         }],
     };
@@ -2798,12 +2833,7 @@ fn issued_frozen_snapshot_preserves_eight_case_cutoffs_after_reopen() {
             hex: format!("{:x}", Sha256::digest(canonical_source.as_bytes())),
         },
     };
-    let publish = |id: u64, result: &ApplicationResult| {
-        let mut fields = serde_json::Map::new();
-        fields.insert(
-            "fabrico11y.application_result.v1".into(),
-            serde_json::from_slice(&result.encode_bounded().unwrap()).unwrap(),
-        );
+    let publish_fields = |id: u64, fields| {
         let raw = serde_json::to_string(&ObservationV3 {
             version: observation::VERSION_V3,
             registry: observation::REGISTRY_V3.into(),
@@ -2833,6 +2863,13 @@ fn issued_frozen_snapshot_preserves_eight_case_cutoffs_after_reopen() {
             source_id: id,
             sha256,
         }
+    };
+    let publish = |id: u64, result: &ApplicationResult| {
+        let fields = serde_json::Map::from_iter([(
+            "fabrico11y.application_result.v1".into(),
+            serde_json::from_slice(&result.encode_bounded().unwrap()).unwrap(),
+        )]);
+        publish_fields(id, fields)
     };
     let mut observed = BTreeMap::new();
     let publish_case = |case: usize, source_id: u64| {
@@ -2995,6 +3032,131 @@ fn issued_frozen_snapshot_preserves_eight_case_cutoffs_after_reopen() {
     assert_eq!(supplement.payload().cases.len(), 8);
     assert_eq!(initial_binding.known_sources.len(), 4);
     assert_eq!(supplement_binding.known_sources.len(), 7);
+    let review_command = |id: u64,
+                          name: &str,
+                          actor: u8,
+                          team: u8,
+                          kind: Kind,
+                          parents: BTreeSet<ContributionId>,
+                          frontier: u64| {
+        let principal = format!(
+            "fabric-review-principal-v1\0{}\0{}\0{name}",
+            authority, roster.scope
+        );
+        let contribution = Contribution {
+            id: ContributionId([id as u8; 32]),
+            actor: ActorId([actor; 32]),
+            principal: PrincipalId(Sha256::digest(principal.as_bytes()).into()),
+            team: Some(TeamId([team; 32])),
+            kind,
+            parents,
+        };
+        let canonical_record = encode_contribution(&contribution).unwrap();
+        let text: String = canonical_record
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let source = publish_fields(
+            id,
+            serde_json::Map::from_iter([("fabrico11y.review_contribution.v1".into(), text.into())]),
+        );
+        Issue {
+            kind: RecordKind::ReviewContribution,
+            receiver: authority.clone(),
+            scope: roster.scope.clone(),
+            restore_epoch: 1,
+            command_id: format!("review-{id}"),
+            expected_frontier: frontier,
+            canonical_record,
+            source,
+        }
+    };
+    let a = review_command(
+        10,
+        "alpha-review",
+        21,
+        41,
+        Kind::Proposal,
+        BTreeSet::new(),
+        3,
+    );
+    let b = review_command(
+        11,
+        "beta-review",
+        22,
+        42,
+        Kind::Proposal,
+        BTreeSet::new(),
+        3,
+    );
+    assert!(
+        matches!(submit(&address, CORPUS, &a), Response::Error { error } if error == "issuer request denied")
+    );
+    assert!(
+        matches!(submit(&address, ALPHA_REVIEW, &b), Response::Error { error }
+        if error == "review contribution attribution mismatch")
+    );
+    let start_race = Barrier::new(3);
+    let (winner, retry, retry_token) = thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            start_race.wait();
+            submit(&address, ALPHA_REVIEW, &a)
+        });
+        let second = scope.spawn(|| {
+            start_race.wait();
+            submit(&address, BETA_REVIEW, &b)
+        });
+        start_race.wait();
+        match (first.join().unwrap(), second.join().unwrap()) {
+            (Response::EvidenceRecordIssued { receipt }, Response::Error { error })
+                if error == "stale issuer frontier" =>
+            {
+                (receipt, b, BETA_REVIEW)
+            }
+            (Response::Error { error }, Response::EvidenceRecordIssued { receipt })
+                if error == "stale issuer frontier" =>
+            {
+                (receipt, a, ALPHA_REVIEW)
+            }
+            other => panic!("unexpected review admission outcome: {other:?}"),
+        }
+    });
+    assert_eq!(winner.ordinal, 4);
+    let mut retry = retry;
+    retry.expected_frontier = 4;
+    assert!(matches!(submit(&address, retry_token, &retry),
+        Response::EvidenceRecordIssued { receipt } if receipt.ordinal == 5));
+
+    let dissent_kind = Kind::Custom {
+        namespace: "fabric.review.v1".into(),
+        name: "objection".into(),
+    };
+    let dissent = review_command(
+        12,
+        "beta-review",
+        22,
+        42,
+        dissent_kind.clone(),
+        BTreeSet::from([ContributionId([10; 32]), ContributionId([11; 32])]),
+        5,
+    );
+    let Response::EvidenceRecordIssued {
+        receipt: dissent_receipt,
+    } = submit(&address, BETA_REVIEW, &dissent)
+    else {
+        panic!("failed to retain attributed objection");
+    };
+    assert_eq!(dissent_receipt.ordinal, 6);
+    let read_dissent = Request::ReadIssuedEvidenceRecord {
+        request: ReadRecord {
+            kind: RecordKind::ReviewContribution,
+            ordinal: dissent_receipt.ordinal,
+            receiver: authority.clone(),
+            scope: roster.scope.clone(),
+            restore_epoch: 1,
+            record_sha256: dissent_receipt.record_sha256,
+        },
+    };
     let read = Request::ReadIssuedEvidenceRecord {
         request: ReadRecord {
             kind: RecordKind::FrozenSnapshot,
@@ -3025,6 +3187,20 @@ fn issued_frozen_snapshot_preserves_eight_case_cutoffs_after_reopen() {
         exchange(&address, NODE, &read),
         Response::Error { .. }
     ));
+    let Response::IssuedEvidenceRecord { readback } =
+        exchange(&address, ALPHA_REVIEW, &read_dissent)
+    else {
+        panic!("authorized peer could not read the objection after reopen");
+    };
+    assert_eq!(readback.receipt, dissent_receipt);
+    assert_eq!(readback.canonical_record, dissent.canonical_record);
+    let restored = decode_contribution(&readback.canonical_record).unwrap();
+    assert_eq!(restored.kind, dissent_kind);
+    assert_eq!(restored.team, Some(TeamId([42; 32])));
+    assert_eq!(
+        restored.parents,
+        BTreeSet::from([ContributionId([10; 32]), ContributionId([11; 32])])
+    );
     stop.store(true, Ordering::Release);
     worker.join().unwrap();
 }
