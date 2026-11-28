@@ -8,6 +8,7 @@ pub mod alert_journal;
 pub mod engine;
 mod handshake;
 mod handshake_io;
+pub mod issuer_config;
 pub mod ledger;
 mod plan_cursor;
 mod segment_ticket;
@@ -238,6 +239,7 @@ struct Auth {
     writers: BTreeMap<String, String>,
     writer_bindings: BTreeMap<String, handshake::WriterBinding>,
     alerts: BTreeMap<String, (String, String)>,
+    issuers: BTreeMap<String, (String, fabric_evidence::issuer::Binding)>,
 }
 struct QuerySlot {
     active: bool,
@@ -281,12 +283,22 @@ pub struct Server {
 }
 impl Server {
     pub fn open(config: Config) -> Result<Self, String> {
-        Self::open_inner(config, None)
+        Self::open_inner(config, None, None)
+    }
+    pub fn open_with_issuer(
+        config: Config,
+        issuer: issuer_config::IssuerProvision,
+    ) -> Result<Self, String> {
+        Self::open_inner(config, None, Some(issuer))
     }
     fn open_inner(
         config: Config,
         inbox: Option<alert_inbox::AlertInboxConfig>,
+        issuer: Option<issuer_config::IssuerProvision>,
     ) -> Result<Self, String> {
+        if issuer.is_some() && config.engine_endpoint.is_some() {
+            return Err("issuer profile requires native receiver".into());
+        }
         let address: SocketAddr = config
             .listen
             .parse()
@@ -355,6 +367,71 @@ impl Server {
                 },
             );
         }
+        let mut issuer_secrets = BTreeMap::new();
+        if let Some(profile) = &issuer {
+            if profile.scopes.is_empty()
+                || profile.scopes.len() > 32
+                || profile.aggregate_bytes == 0
+                || profile.physical_reserve_bytes == 0
+                || profile.policy_sha256 == [0; 32]
+            {
+                return Err("invalid issuer profile".into());
+            }
+            let mut issuer_scopes = std::collections::BTreeSet::new();
+            let mut principal_names = std::collections::BTreeSet::new();
+            let mut total = 0u64;
+            for scope in &profile.scopes {
+                if !valid(&scope.name)
+                    || !issuer_scopes.insert(scope.name.clone())
+                    || !nodes.contains_key(&scope.allowed_origin)
+                    || scope.max_bytes == 0
+                    || scope.max_rows == 0
+                    || scope.principals.is_empty()
+                    || scope.principals.len() > 32
+                {
+                    return Err("invalid issuer scope".into());
+                }
+                total = total
+                    .checked_add(scope.max_bytes)
+                    .ok_or("issuer quota overflow")?;
+                for principal in &scope.principals {
+                    if !valid(&principal.name) || !principal_names.insert(principal.name.clone()) {
+                        return Err("invalid issuer principal".into());
+                    }
+                    let token = secret(&principal.credential_file)?;
+                    if matches(&reader, &token)
+                        || nodes
+                            .values()
+                            .chain(writers.values())
+                            .any(|s| matches(s, &token))
+                        || issuer_secrets.values().any(
+                            |(s, _): &(String, fabric_evidence::issuer::Binding)| {
+                                matches(s, &token)
+                            },
+                        )
+                    {
+                        return Err("credentials must have disjoint grants".into());
+                    }
+                    // The receiver authority is bound after the ledger opens.
+                    issuer_secrets.insert(
+                        principal.name.clone(),
+                        (
+                            token,
+                            fabric_evidence::issuer::Binding {
+                                receiver: String::new(),
+                                scope: scope.name.clone(),
+                                restore_epoch: profile.restore_epoch,
+                                principal: principal.name.clone(),
+                                credential_generation: principal.credential_generation,
+                            },
+                        ),
+                    );
+                }
+            }
+            if total > profile.aggregate_bytes {
+                return Err("issuer aggregate quota exceeded".into());
+            }
+        }
         if config
             .node_quota_bytes
             .keys()
@@ -410,6 +487,27 @@ impl Server {
             .lock()
             .map_err(|_| "canonical lock")?
             .provision_plan_scopes(&config.decision_writers)?;
+        if let Some(profile) = &issuer {
+            let mut state = ledger.lock().map_err(|_| "canonical lock")?;
+            for (_, binding) in issuer_secrets.values_mut() {
+                binding.receiver = state.authority.clone();
+            }
+            let mut principals = Vec::new();
+            for scope in &profile.scopes {
+                for principal in &scope.principals {
+                    let (token, binding) = issuer_secrets
+                        .get(&principal.name)
+                        .ok_or("missing issuer credential")?;
+                    principals.push(issuer_config::ProvisionedPrincipal {
+                        binding: binding.clone(),
+                        credential_sha256: Sha256::digest(token.as_bytes()).into(),
+                        can_submit_corpus: principal.can_submit_corpus,
+                        disclose_receipts: principal.disclose_receipts,
+                    });
+                }
+            }
+            state.provision_issuer(profile, &principals)?;
+        }
         ledger::private_dir(&config.projection)?;
         let projection_usable = config.projection_quota_bytes.saturating_sub(64 * 1024);
         let default_projection_origin_quota =
@@ -437,6 +535,7 @@ impl Server {
             writers,
             writer_bindings,
             alerts: BTreeMap::new(),
+            issuers: issuer_secrets,
         };
         let telemetry = ServerTelemetry::from_env(&auth).unwrap_or_else(|error| {
             eprintln!("fabric-server: self-telemetry disabled: {error}");
@@ -490,7 +589,7 @@ impl Server {
         config: Config,
         inbox: alert_inbox::AlertInboxConfig,
     ) -> Result<Self, String> {
-        Self::open_inner(config, Some(inbox))
+        Self::open_inner(config, Some(inbox), None)
     }
     fn configure_alert_inbox(
         auth: &mut Auth,
@@ -685,6 +784,7 @@ impl Server {
             writers: self.auth.writers.clone(),
             writer_bindings: self.auth.writer_bindings.clone(),
             alerts: self.auth.alerts.clone(),
+            issuers: self.auth.issuers.clone(),
             authority: self.reads.authority.clone(),
         });
         let preauth_limit = (connection_limit * 4).clamp(16, 128);
@@ -1312,6 +1412,10 @@ fn handle(
     {
         return Err("alert credential required for inbox only".into());
     }
+    let issuer = grant.issuer();
+    if issuer.is_some() && !matches!(&request, Request::IssueCorpusRevision { .. }) {
+        return Err("issuer credential cannot perform this operation".into());
+    }
     if writer.is_some()
         && !matches!(
             &request,
@@ -1407,6 +1511,14 @@ fn handle(
                     limit,
                     Some(checkpoint),
                 )
+        }
+        Request::IssueCorpusRevision { request } => {
+            let issuer = issuer.ok_or("issuer credential required")?;
+            let receipt = ledger
+                .lock()
+                .map_err(|_| "canonical lock")?
+                .issue_corpus_revision(issuer, &request)?;
+            Ok(Response::CorpusRevisionIssued { receipt })
         }
         Request::AcceptPlan { body } => {
             let writer = writer.ok_or("decision writer credential required")?;
@@ -1967,6 +2079,7 @@ mod receipt_tests {
             writers: server.auth.writers.clone(),
             writer_bindings: server.auth.writer_bindings.clone(),
             alerts: server.auth.alerts.clone(),
+            issuers: server.auth.issuers.clone(),
             authority: server.reads.authority.clone(),
         };
         let secret = if credential == "reader" {

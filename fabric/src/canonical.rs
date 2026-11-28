@@ -299,6 +299,9 @@ pub struct PlanPage {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    IssueCorpusRevision {
+        request: fabric_evidence::issuer::Request,
+    },
     Ingest {
         origin: String,
         records: Vec<ForwardRecord>,
@@ -451,6 +454,9 @@ pub struct AlertInboxEntry {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Response {
+    CorpusRevisionIssued {
+        receipt: fabric_evidence::issuer::Receipt,
+    },
     Committed {
         authority: String,
         origin: String,
