@@ -1,2 +1,8 @@
 [alias]
 xtask = "run --locked --package xtask --"
+
+[registries.crates-io]
+min-publish-age = "3 days"
+
+[resolver]
+incompatible-publish-age = "deny"

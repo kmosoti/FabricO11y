@@ -237,3 +237,13 @@ qualify advisory, license, unused-dependency, or package-age policy. Other
 Rust patches/MSRVs, Kani, Loom, and untested verifier or target combinations
 remain unqualified; #248 retains ownership of adopting dependency-policy
 gates.
+
+## Repository-scoped resolver policy
+
+The repository's Cargo configuration requires three days of age for new
+crates.io resolution with published timestamps. Normal builds keep their
+checked-in locks. A version already locked, a registry record without
+publication time, and a `cargo install` invocation are outside Cargo's age
+selection guarantee. The historical measurements above retain their original
+source and tool identities. This setting does not supply lockfile advisory
+review or a cargo-deny or cargo-vet policy.

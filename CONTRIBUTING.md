@@ -109,6 +109,23 @@ Follow the product constraints in [the direction document](docs/direction.md) an
 [architecture specification](docs/architecture.md).
 Keep changes focused, preserve existing behavior and Sans-I/O boundaries (`admission-kernel`, `fabric-core`, `fabric-graph`), make errors and resource limits explicit, and keep optional frontend dependencies out of headless builds. When adding or updating a knowledge record, keep its content in Markdown and its provenance, ratification state, and relations in [`knowledge/records.toml`](knowledge/records.toml).
 
+### Dependency resolution
+
+The pinned Cargo toolchain holds back crates.io versions published in the last
+three days during new resolution. Keep normal checks and builds on the committed
+lockfiles with `--locked`. Cargo retains a version already in a lockfile and
+cannot evaluate this policy when the registry omits publication time. The age
+setting does not audit installed tools, nor does it check licenses or advisories.
+
+For a security fix that requires an earlier update, scope an override to the one
+update command. Record the crate, exact version, rationale, and resulting lock
+changes in the dependency review. Review transitive changes caused by the same
+command. Keep the standard policy for subsequent resolution.
+
+See the [Cargo resolver configuration](https://doc.rust-lang.org/cargo/reference/config.html#resolverincompatible-publish-age)
+and the [verifier and dependency-policy evidence](knowledge/observations/O-0294-product-verifier-and-dependency-policy.md)
+for their measured scope.
+
 ### Optional frontend changes
 
 Follow [D-0192](knowledge/decisions/D-0192-optional-frontend.md) for the
