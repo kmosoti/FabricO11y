@@ -349,6 +349,52 @@ jobs:
           name: optional-web-preflight
           path: web-preflight/*
           if-no-files-found: error
+      - name: Build and inspect the separate optional PWA archive
+        shell: bash
+        env:
+          SOURCE_TREE: ${{ needs.package-source.outputs.tree }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]
+          export TMPDIR="$RUNNER_TEMP"
+          dist="$RUNNER_TEMP/web-dist"
+          prefix="fabrico11y-pwa-$RELEASE_TAG"
+          stage="$RUNNER_TEMP/pwa-stage/$prefix"
+          inspect="$RUNNER_TEMP/pwa-inspect"
+          mkdir -p "$stage" "$inspect" pwa-preflight
+          node frontend/pwa/worker-test.cjs
+          node frontend/pwa/assemble.cjs "$dist" "$stage/pwa"
+          node frontend/pwa/verify-package.cjs "$stage/pwa" "$dist"
+          test -f LICENSE && test ! -L LICENSE
+          cp LICENSE "$stage/LICENSE"
+          (cd "$dist" && sha256sum index.html *.css *.js *.wasm) > "$stage/SOURCE-SHA256SUMS"
+          frontend_lock=$(sha256sum frontend/Cargo.lock | cut -d' ' -f1)
+          jq -n --arg commit "$GITHUB_SHA" --arg tree "$SOURCE_TREE" --arg tag "$RELEASE_TAG" \
+            --arg frontend_lock_sha256 "$frontend_lock" --arg generation "$(jq -er .generation "$stage/pwa/build.json")" \
+            '{schema:"fabrico11y.pwa.preflight.v1",commit:$commit,tree:$tree,tag:$tag,frontend_lock_sha256:$frontend_lock_sha256,generation:$generation,rust:"1.100.0",trunk:"0.22.1",wasm_bindgen:"0.2.130",wasm_opt:"version_131",build:"release; wasm-opt z",profile:"optional PWA static preflight only"}' > "$stage/MANIFEST.json"
+          (cd "$stage" && find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS && sha256sum --check --strict SHA256SUMS)
+          test -z "$(find "$stage" ! -type d ! -type f -print -quit)"
+          test "$(find "$stage" -type f | wc -l)" -eq 16
+          tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$RUNNER_TEMP/pwa-stage" -cf - "$prefix" | gzip -n > "pwa-preflight/$prefix.tar.gz"
+          (cd pwa-preflight && sha256sum "$prefix.tar.gz" > SHA256SUMS && sha256sum --check --strict SHA256SUMS)
+          tar -xzf "pwa-preflight/$prefix.tar.gz" -C "$inspect" --no-same-owner --no-same-permissions
+          test -z "$(find "$inspect/$prefix" ! -type d ! -type f -print -quit)"
+          diff -r "$stage" "$inspect/$prefix"
+          (cd "$inspect/$prefix" && sha256sum --check --strict SHA256SUMS)
+          node frontend/pwa/verify-package.cjs "$inspect/$prefix/pwa" "$dist"
+          cmp LICENSE "$inspect/$prefix/LICENSE"
+          rm -r "$inspect/$prefix"
+          test ! -e "$inspect/$prefix"
+          printf '### Optional PWA preflight\n\nStatic package only; browser lifecycle and mobile qualification are separate.\n\n' >> "$GITHUB_STEP_SUMMARY"
+          cat pwa-preflight/SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: optional-pwa-preflight
+          path: pwa-preflight/*
+          if-no-files-found: error
 
   qualify-bundle:
     name: Record exact main artifact qualification
