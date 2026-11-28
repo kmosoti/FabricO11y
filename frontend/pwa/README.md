@@ -18,14 +18,17 @@ bounds bytes and waits at most 15 seconds per fetch. Failed installation removes
 its incomplete generation. Controlled exact listed GETs are served only after
 cache bytes are rechecked; missing or corrupted bytes fail with 503. Other
 requests bypass the worker, including all queries and private response bodies.
-The app does not start if opened without this scope's worker.
+The entry requires the active worker at the exact scope and script URL to
+return its build-bound token before dynamically importing the application.
+Unknown paths and query-string GETs inside the application scope return 404;
+POST and traffic outside that scope remain network requests.
 
 No forced activation is used. An update waits for old controlled tabs to close;
 setup reports a waiting or stale worker and requires explicit retry. Once the
 new worker activates, it removes only old caches bearing this exact scope's
-owned generation prefix. Existing generation collisions are refused, including
-orphaned caches left by interruption: close app tabs and clear the site's
-storage before retry. Rollback is a deliberate redeployment and uses the same
+owned generation prefix. An existing generation is reused only after every cached asset passes the
+size and hash checks. An incomplete or corrupt existing generation is left
+untouched: close app tabs and clear the site's storage before retry. Rollback is a deliberate redeployment and uses the same
 normal waiting mechanism. Offline means only the public shell may be available;
 query results and authorization are never represented as current offline.
 
