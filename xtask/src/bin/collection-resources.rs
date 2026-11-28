@@ -446,7 +446,7 @@ mod memory_peak {
                 || fields[0].is_empty()
                 || !fields[0]
                     .bytes()
-                    .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+                    .all(|byte| byte.is_ascii_lowercase() || matches!(byte, b'_' | b'.'))
             {
                 return Err(Reading::Invalid);
             }
@@ -1065,7 +1065,9 @@ mod memory_peak {
                 Reading::Available(4096)
             );
             assert_eq!(
-                cpu_usage_ns("usage_usec 17\nuser_usec 10\nsystem_usec 7\n"),
+                cpu_usage_ns(
+                    "usage_usec 17\nuser_usec 10\nsystem_usec 7\nnice_usec 0\ncore_sched.force_idle_usec 0\n"
+                ),
                 MetricReading::Available(17_000)
             );
             assert_eq!(
