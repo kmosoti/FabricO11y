@@ -1418,7 +1418,7 @@ fn handle(
     if issuer.is_some()
         && !matches!(
             &request,
-            Request::IssueCorpusRevision { .. } | Request::ReadIssuedCorpusRevision { .. }
+            Request::IssueCorpusRecord { .. } | Request::ReadIssuedCorpusRecord { .. }
         )
     {
         return Err("issuer credential cannot perform this operation".into());
@@ -1519,17 +1519,15 @@ fn handle(
                     Some(checkpoint),
                 )
         }
-        Request::IssueCorpusRevision { request } => {
+        Request::IssueCorpusRecord { request } => {
             let issuer = issuer.ok_or("issuer credential required")?;
-            let receipt =
-                canonical_state(ledger, reads)?.issue_corpus_revision(issuer, &request)?;
-            Ok(Response::CorpusRevisionIssued { receipt })
+            let receipt = canonical_state(ledger, reads)?.issue_corpus_record(issuer, &request)?;
+            Ok(Response::CorpusRecordIssued { receipt })
         }
-        Request::ReadIssuedCorpusRevision { request } => {
+        Request::ReadIssuedCorpusRecord { request } => {
             let issuer = issuer.ok_or("issuer credential required")?;
-            let readback =
-                canonical_state(ledger, reads)?.read_issued_revision(issuer, &request)?;
-            Ok(Response::IssuedCorpusRevision { readback })
+            let readback = canonical_state(ledger, reads)?.read_issued_record(issuer, &request)?;
+            Ok(Response::IssuedCorpusRecord { readback })
         }
         Request::AcceptPlan { body } => {
             let writer = writer.ok_or("decision writer credential required")?;

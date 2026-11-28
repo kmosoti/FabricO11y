@@ -2257,8 +2257,8 @@ fn alert_inbox_real_serve_config_and_cli_process() {
 #[test]
 fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt() {
     use crate::issuer_config::{IssuerPrincipal, IssuerProvision, IssuerScope};
-    use fabric_corpus::{Kind, RevisionBody, SourceClaim};
-    use fabric_evidence::issuer::{ReadRevision, Request as Issue, RetainedSource};
+    use fabric_corpus::{Attestation, Kind, Predicate, Relation, RevisionBody, SourceClaim};
+    use fabric_evidence::issuer::{CorpusKind, ReadRecord, Request as Issue, RetainedSource};
     use std::collections::BTreeSet;
 
     const ISSUER: &str = "separate-corpus-issuer-test-key";
@@ -2278,7 +2278,7 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
             name: "research".into(),
             allowed_origin: "origin".into(),
             max_bytes: 1 << 16,
-            max_rows: 3,
+            max_rows: 6,
             principals: vec![IssuerPrincipal {
                 name: "reviewer".into(),
                 credential_generation: 1,
@@ -2333,21 +2333,21 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
         extensions: BTreeMap::new(),
     };
     let command = |id: &str, frontier, body: &RevisionBody| Issue {
+        kind: CorpusKind::Revision,
         receiver: authority.clone(),
         scope: "research".into(),
         restore_epoch: 1,
         command_id: id.into(),
         expected_frontier: frontier,
-        revision_bytes: body.canonical_bytes().unwrap(),
+        canonical_record: body.canonical_bytes().unwrap(),
         source: RetainedSource {
             origin: "origin".into(),
             source_id: 1,
             sha256: source_sha256,
         },
     };
-    let submit = |addr: &str, token, request| {
-        exchange(addr, token, &Request::IssueCorpusRevision { request })
-    };
+    let submit =
+        |addr: &str, token, request| exchange(addr, token, &Request::IssueCorpusRecord { request });
     let body = revision("initial", BTreeSet::new());
     let first = command("initial", 0, &body);
     for credential in [READER, NODE, WRITER] {
@@ -2388,11 +2388,11 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
         Response::Error { .. }
     ));
     let saved = match submit(&address, ISSUER, first.clone()) {
-        Response::CorpusRevisionIssued { receipt } => receipt,
+        Response::CorpusRecordIssued { receipt } => receipt,
         other => panic!("expected original receipt: {other:?}"),
     };
     assert_eq!(saved.ordinal, 1);
-    assert_eq!(saved.revision_sha256, body.digest().unwrap());
+    assert_eq!(saved.record_sha256, body.digest().unwrap());
     assert_eq!(saved.source.sha256, source_sha256);
     assert_eq!(saved.policy_sha256, profile.policy_sha256);
 
@@ -2400,11 +2400,7 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
     let mut candidates = Vec::new();
     for id in ["left", "right"] {
         let barrier = barrier.clone();
-        let candidate = command(
-            id,
-            1,
-            &revision(id, BTreeSet::from([saved.revision_sha256])),
-        );
+        let candidate = command(id, 1, &revision(id, BTreeSet::from([saved.record_sha256])));
         let address = address.clone();
         candidates.push(thread::spawn(move || {
             barrier.wait();
@@ -2416,7 +2412,7 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
     let mut refused = 0;
     for candidate in candidates {
         match candidate.join().unwrap() {
-            Response::CorpusRevisionIssued { receipt } if receipt.ordinal == 2 => accepted += 1,
+            Response::CorpusRecordIssued { receipt } if receipt.ordinal == 2 => accepted += 1,
             Response::Error { error } if error == "stale issuer frontier" => refused += 1,
             other => panic!("unexpected concurrent result: {other:?}"),
         }
@@ -2429,7 +2425,7 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
     let third = command(
         "third",
         2,
-        &revision("third", BTreeSet::from([saved.revision_sha256])),
+        &revision("third", BTreeSet::from([saved.record_sha256])),
     );
     assert!(
         matches!(submit(&address, ISSUER, third.clone()), Response::Error { error }
@@ -2437,15 +2433,17 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
     );
     fs::remove_file(obstacle).unwrap();
     assert!(
-        matches!(submit(&address, ISSUER, third), Response::CorpusRevisionIssued { receipt } if receipt.ordinal == 3)
+        matches!(submit(&address, ISSUER, third), Response::CorpusRecordIssued { receipt } if receipt.ordinal == 3)
     );
 
-    let read_revision = Request::ReadIssuedCorpusRevision {
-        request: ReadRevision {
+    let read_revision = Request::ReadIssuedCorpusRecord {
+        request: ReadRecord {
+            kind: CorpusKind::Revision,
+            ordinal: saved.ordinal,
             receiver: authority.clone(),
             scope: "research".into(),
             restore_epoch: 1,
-            revision_sha256: saved.revision_sha256,
+            record_sha256: saved.record_sha256,
         },
     };
     assert!(matches!(
@@ -2460,7 +2458,7 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
         .provision_issuer(&revoked, &[])
         .unwrap();
     let mut changed = first.clone();
-    changed.revision_bytes.push(0);
+    changed.canonical_record.push(0);
     let mut missing = first.clone();
     missing.command_id = "never-issued".into();
     for probe in [first.clone(), changed, missing] {
@@ -2484,15 +2482,108 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
     fs::write(&credential, ROTATED).unwrap();
     let (address, stop, ledger, task) = start_issuer(&profile);
     assert!(
-        matches!(submit(&address, ROTATED, first), Response::CorpusRevisionIssued { receipt } if receipt == saved)
+        matches!(submit(&address, ROTATED, first), Response::CorpusRecordIssued { receipt } if receipt == saved)
     );
     assert!(
-        matches!(exchange(&address, ROTATED, &read_revision), Response::IssuedCorpusRevision { readback }
-        if readback.receipt == saved && readback.canonical_revision == body.canonical_bytes().unwrap())
+        matches!(exchange(&address, ROTATED, &read_revision), Response::IssuedCorpusRecord { readback }
+        if readback.receipt == saved && readback.canonical_record == body.canonical_bytes().unwrap())
     );
-    let fourth = command("fourth", 3, &revision("fourth", BTreeSet::new()));
+    let mut altered = saved.clone();
+    for field in 0..3 {
+        match field {
+            0 => altered.ordinal += 1,
+            1 => altered.principal = "impostor".into(),
+            _ => altered.command_id = "different-command".into(),
+        }
+        ledger
+            .lock()
+            .unwrap()
+            .replace_issuer_receipt(saved.ordinal, &altered);
+        assert!(
+            matches!(exchange(&address, ROTATED, &read_revision), Response::Error { error }
+            if error == "issuer record unavailable")
+        );
+        altered = saved.clone();
+    }
+    ledger
+        .lock()
+        .unwrap()
+        .replace_issuer_receipt(saved.ordinal, &saved);
+
+    let mut relation = Relation {
+        subject: saved.record_sha256,
+        predicate: Predicate::Refines,
+        object: saved.record_sha256,
+        attributed_to: "impostor".into(),
+        extensions: BTreeMap::new(),
+    };
+    let corpus_command = |kind, id: &str, frontier, record: Vec<u8>| Issue {
+        kind,
+        canonical_record: record,
+        ..command(id, frontier, &body)
+    };
+    let forged_relation = corpus_command(
+        CorpusKind::Relation,
+        "relation",
+        3,
+        relation.canonical_bytes().unwrap(),
+    );
     assert!(
-        matches!(submit(&address, ROTATED, fourth), Response::Error { error } if error == "issuer scope capacity exhausted")
+        matches!(submit(&address, ROTATED, forged_relation), Response::Error { error } if error == "issuer attribution denied")
+    );
+    relation.attributed_to = "reviewer".into();
+    let accepted_relation = corpus_command(
+        CorpusKind::Relation,
+        "relation",
+        3,
+        relation.canonical_bytes().unwrap(),
+    );
+    assert!(
+        matches!(submit(&address, ROTATED, accepted_relation), Response::CorpusRecordIssued { receipt }
+        if receipt.ordinal == 4 && receipt.kind == CorpusKind::Relation && receipt.record_sha256 == relation.digest().unwrap())
+    );
+
+    let mut attestation = Attestation {
+        revision: [0x88; 32],
+        attributed_to: "reviewer".into(),
+        statement: "Synthetic review".into(),
+    };
+    let unavailable = corpus_command(
+        CorpusKind::Attestation,
+        "attestation",
+        4,
+        attestation.canonical_bytes().unwrap(),
+    );
+    assert!(
+        matches!(submit(&address, ROTATED, unavailable), Response::Error { error } if error == "issuer reference denied")
+    );
+    attestation.revision = saved.record_sha256;
+    let statement = attestation.canonical_bytes().unwrap();
+    let statement_sha256: [u8; 32] = Sha256::digest(&statement).into();
+    for (id, frontier) in [("attestation", 4), ("another-attestation", 5)] {
+        let accepted = corpus_command(CorpusKind::Attestation, id, frontier, statement.clone());
+        assert!(
+            matches!(submit(&address, ROTATED, accepted), Response::CorpusRecordIssued { receipt }
+            if receipt.ordinal == frontier + 1 && receipt.kind == CorpusKind::Attestation && receipt.record_sha256 == statement_sha256)
+        );
+        let read = Request::ReadIssuedCorpusRecord {
+            request: ReadRecord {
+                kind: CorpusKind::Attestation,
+                ordinal: frontier + 1,
+                receiver: authority.clone(),
+                scope: "research".into(),
+                restore_epoch: 1,
+                record_sha256: statement_sha256,
+            },
+        };
+        assert!(
+            matches!(exchange(&address, ROTATED, &read), Response::IssuedCorpusRecord { readback }
+            if readback.receipt.command_id == id && readback.canonical_record == statement)
+        );
+    }
+    let full = command("full", 6, &revision("full", BTreeSet::new()));
+    assert!(
+        matches!(submit(&address, ROTATED, full), Response::Error { error } if error == "issuer scope capacity exhausted")
     );
     stop.store(true, Ordering::SeqCst);
     task.join().unwrap();
