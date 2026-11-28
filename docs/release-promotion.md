@@ -33,11 +33,12 @@ necessary. Keep the main review, required checks and deployment gate active.
    as its version input and select `qualify`. To verify packaging on
    `develop` or a feature branch, select `preflight`. Preflight builds and
    uploads the Fedora RPM, Debian package and glibc-baseline tarball with read
-   access. A `develop` preflight also uploads a separate static browser archive
-   built with the pinned release optimizer. It includes no gateway, service, or
-   holder authentication and does not qualify a frontend release profile. It
-   includes the project license; dependency license and advisory review remains
-   necessary before publication.
+   access. A `develop` preflight also uploads separate static browser and PWA
+   archives built from the pinned release optimizer's output. Each has its own
+   checksum and source metadata, and includes the project license. They do not
+   include a gateway, service or holder authentication. Browser lifecycle,
+   mobile and authenticated deployment qualification are separate; dependency
+   license and advisory review remain necessary before publication.
    The qualification run also uploads the
    combined bundle, records its source tree and hashes, and attests the bytes.
 3. After qualification succeeds, download and inspect `release-bundle`. Record
