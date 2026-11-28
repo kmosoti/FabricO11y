@@ -236,3 +236,51 @@ fn relation_golden_and_idempotence() {
     );
     assert_eq!(c.relations().len(), 3);
 }
+
+#[test]
+fn canonical_revision_decode_and_parent_lookup_are_strict() {
+    use fabric_corpus::portable::{PortableError, decode_revision};
+    let original = body("x");
+    let mut golden = b"fabric-corpus/revision\0\x01".to_vec();
+    golden.extend_from_slice(&1u64.to_be_bytes());
+    golden.extend_from_slice(b"x");
+    golden.push(5);
+    golden.extend_from_slice(&5u64.to_be_bytes());
+    golden.extend_from_slice(b"hello");
+    golden.extend_from_slice(&[0; 24]);
+    assert_eq!(decode_revision(&golden), Ok(original.clone()));
+    let mut trailing = golden.clone();
+    trailing.push(0);
+    assert_eq!(decode_revision(&trailing), Err(PortableError::Invalid));
+    let mut invalid = golden.clone();
+    invalid["fabric-corpus/revision\0\x01".len() + 9] = 255;
+    assert_eq!(decode_revision(&invalid), Err(PortableError::Invalid));
+    assert_eq!(
+        decode_revision(&vec![0; fabric_corpus::MAX_CANONICAL_BYTES + 1]),
+        Err(PortableError::Limit)
+    );
+
+    let mut child = body("x");
+    child.parents = [[1; 32], [2; 32]].into_iter().collect();
+    let mut reversed = child.canonical_bytes().unwrap();
+    let start = reversed.windows(32).position(|w| w == [1; 32]).unwrap();
+    reversed[start..start + 32].copy_from_slice(&[2; 32]);
+    reversed[start + 32..start + 64].copy_from_slice(&[1; 32]);
+    assert_eq!(decode_revision(&reversed), Err(PortableError::Invalid));
+    let first = [1; 32];
+    let second = [2; 32];
+    assert_eq!(
+        child.validate_parents(|id| if *id == first { Some(&original) } else { None }),
+        Err(Error::MissingParent(second))
+    );
+    let other = body("other");
+    assert_eq!(
+        child.validate_parents(|id| if *id == first {
+            Some(&original)
+        } else {
+            Some(&other)
+        }),
+        Err(Error::ParentObjectMismatch(second))
+    );
+    assert_eq!(child.validate_parents(|_| Some(&original)), Ok(()));
+}
