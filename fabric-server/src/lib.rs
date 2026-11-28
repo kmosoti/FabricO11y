@@ -400,6 +400,12 @@ impl Server {
                     if !valid(&principal.name) || !principal_names.insert(principal.name.clone()) {
                         return Err("invalid issuer principal".into());
                     }
+                    if principal
+                        .review_author
+                        .is_some_and(|author| author.actor == [0; 32] || author.team == [0; 32])
+                    {
+                        return Err("invalid issuer review attribution".into());
+                    }
                     let token = secret(&principal.credential_file)?;
                     if matches(&reader, &token)
                         || nodes
@@ -505,6 +511,7 @@ impl Server {
                         credential_sha256: Sha256::digest(token.as_bytes()).into(),
                         can_submit_corpus: principal.can_submit_corpus,
                         can_freeze_snapshot: principal.can_freeze_snapshot,
+                        review_author: principal.review_author,
                         disclose_receipts: principal.disclose_receipts,
                     });
                 }

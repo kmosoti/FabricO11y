@@ -9,6 +9,7 @@ publish = false
 fabric = { path = "../fabric" }
 fabric-ops = { path = "../fabric-ops" }
 fabric-alert = { path = "../fabric-alert" }
+fabric-colloquium = { path = "../fabric-colloquium" }
 fabric-corpus = { path = "../fabric-corpus" }
 fabric-evidence = { path = "../fabric-evidence" }
 fabric-query = { path = "../fabric-query" }
