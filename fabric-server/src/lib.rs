@@ -285,7 +285,9 @@ impl Server {
     pub fn open(config: Config) -> Result<Self, String> {
         Self::open_inner(config, None, None)
     }
-    pub fn open_with_issuer(
+    // Activate only inside the qualification harness until reservations are measured.
+    #[cfg(test)]
+    fn open_with_issuer(
         config: Config,
         issuer: issuer_config::IssuerProvision,
     ) -> Result<Self, String> {
@@ -1413,7 +1415,12 @@ fn handle(
         return Err("alert credential required for inbox only".into());
     }
     let issuer = grant.issuer();
-    if issuer.is_some() && !matches!(&request, Request::IssueCorpusRevision { .. }) {
+    if issuer.is_some()
+        && !matches!(
+            &request,
+            Request::IssueCorpusRevision { .. } | Request::ReadIssuedCorpusRevision { .. }
+        )
+    {
         return Err("issuer credential cannot perform this operation".into());
     }
     if writer.is_some()
@@ -1514,11 +1521,15 @@ fn handle(
         }
         Request::IssueCorpusRevision { request } => {
             let issuer = issuer.ok_or("issuer credential required")?;
-            let receipt = ledger
-                .lock()
-                .map_err(|_| "canonical lock")?
-                .issue_corpus_revision(issuer, &request)?;
+            let receipt =
+                canonical_state(ledger, reads)?.issue_corpus_revision(issuer, &request)?;
             Ok(Response::CorpusRevisionIssued { receipt })
+        }
+        Request::ReadIssuedCorpusRevision { request } => {
+            let issuer = issuer.ok_or("issuer credential required")?;
+            let readback =
+                canonical_state(ledger, reads)?.read_issued_revision(issuer, &request)?;
+            Ok(Response::IssuedCorpusRevision { readback })
         }
         Request::AcceptPlan { body } => {
             let writer = writer.ok_or("decision writer credential required")?;

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const MAX_ID: usize = 128;
-const MAX_REQUEST: usize = 65_536;
+pub const MAX_REVISION_BYTES: usize = 65_536;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Binding {
@@ -39,6 +39,20 @@ pub struct Request {
     pub expected_frontier: u64,
     pub revision_bytes: Vec<u8>,
     pub source: RetainedSource,
+}
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadRevision {
+    pub receiver: String,
+    pub scope: String,
+    pub restore_epoch: u64,
+    pub revision_sha256: [u8; 32],
+}
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevisionReadback {
+    pub receipt: Receipt,
+    pub canonical_revision: Vec<u8>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Prior {
@@ -143,7 +157,7 @@ pub fn decide(
         || !valid(&request.source.origin)
         || !(1..=i64::MAX as u64).contains(&request.source.source_id)
         || request.revision_bytes.is_empty()
-        || request.revision_bytes.len() > MAX_REQUEST
+        || request.revision_bytes.len() > MAX_REVISION_BYTES
     {
         return Err(Error::Invalid);
     }

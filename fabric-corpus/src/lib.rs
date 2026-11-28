@@ -304,15 +304,15 @@ impl RevisionBody {
     }
 
     /// Check parents against a caller-supplied lookup. The caller is responsible
-    /// for ensuring each returned body actually belongs to the requested digest
+    /// for ensuring each returned object identity actually belongs to the requested digest
     /// and for applying any authority or custody rules before this check.
     pub fn validate_parents<'a>(
         &self,
-        mut lookup: impl FnMut(&RevisionDigest) -> Option<&'a RevisionBody>,
+        mut lookup: impl FnMut(&RevisionDigest) -> Option<&'a str>,
     ) -> Result<(), Error> {
         for parent in &self.parents {
             let prior = lookup(parent).ok_or(Error::MissingParent(*parent))?;
-            if prior.object_id != self.object_id {
+            if prior != self.object_id {
                 return Err(Error::ParentObjectMismatch(*parent));
             }
         }
@@ -334,7 +334,7 @@ impl Corpus {
         if self.revisions.contains_key(&digest) {
             return Err(Error::DuplicateRevision(digest));
         }
-        body.validate_parents(|parent| self.revisions.get(parent))?;
+        body.validate_parents(|parent| self.revisions.get(parent).map(|r| r.object_id.as_str()))?;
         self.revisions.insert(digest, body);
         Ok(digest)
     }
