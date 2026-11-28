@@ -1,4 +1,4 @@
-//! Bounded async Linux host, cgroup v2, systemd, filesystem, GPU, and OTLP collectors.
+//! Bounded async Linux host, cgroup v2, systemd, filesystem, GPU, and Fabric telemetry collection.
 
 pub mod cgroups;
 pub mod channel;
