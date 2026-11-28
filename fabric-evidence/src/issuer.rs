@@ -1,5 +1,6 @@
-//! Unratified pure corpus-revision commit decision. All authentication,
+//! Pure corpus-revision commit decision. All authentication,
 //! durable grant reads, receipt lookup, and atomic commit belong to the adapter.
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const MAX_ID: usize = 128;
@@ -20,7 +21,16 @@ pub struct Grant {
     pub corpus_revision: bool,
     pub disclose_receipts: bool,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Identity and digest of the full, original, retained canonical source row.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetainedSource {
+    pub origin: String,
+    pub source_id: u64,
+    pub sha256: [u8; 32],
+}
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Request {
     pub receiver: String,
     pub scope: String,
@@ -28,11 +38,35 @@ pub struct Request {
     pub command_id: String,
     pub expected_frontier: u64,
     pub revision_bytes: Vec<u8>,
+    pub source: RetainedSource,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Prior {
     pub request_digest: [u8; 32],
     pub ordinal: u64,
+}
+/// Stable key within one receiver, scope and issuer epoch. Regrant can
+/// authorize the same principal to recover a result across credential rotations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReceiptKey<'a> {
+    pub receiver: &'a str,
+    pub scope: &'a str,
+    pub restore_epoch: u64,
+    pub principal: &'a str,
+    pub command_id: &'a str,
+}
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Receipt {
+    pub receiver: String,
+    pub scope: String,
+    pub restore_epoch: u64,
+    pub principal: String,
+    pub command_id: String,
+    pub ordinal: u64,
+    pub revision_sha256: [u8; 32],
+    pub policy_sha256: [u8; 32],
+    pub source: RetainedSource,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision {
@@ -49,6 +83,8 @@ pub enum Error {
     Conflict,
     StaleFrontier,
     Overflow,
+    ReceiptUnavailable,
+    InconsistentReceipt,
 }
 
 fn valid(s: &str) -> bool {
@@ -64,6 +100,7 @@ fn digest(request: &Request, principal: &str) -> [u8; 32] {
         request.receiver.as_str(),
         request.scope.as_str(),
         request.command_id.as_str(),
+        request.source.origin.as_str(),
         principal,
     ] {
         hash.update((value.len() as u64).to_be_bytes());
@@ -71,6 +108,8 @@ fn digest(request: &Request, principal: &str) -> [u8; 32] {
     }
     hash.update(request.restore_epoch.to_be_bytes());
     hash.update(request.expected_frontier.to_be_bytes());
+    hash.update(request.source.source_id.to_be_bytes());
+    hash.update(request.source.sha256);
     hash.update((request.revision_bytes.len() as u64).to_be_bytes());
     hash.update(&request.revision_bytes);
     hash.finalize().into()
@@ -85,7 +124,7 @@ pub fn decide(
     grant: &Grant,
     request: &Request,
     frontier: u64,
-    lookup: impl FnOnce(&str, &str, &str) -> Option<Prior>,
+    lookup: impl FnOnce(ReceiptKey<'_>) -> Result<Option<Prior>, Error>,
 ) -> Result<Decision, Error> {
     if !grant.active
         || !grant.corpus_revision
@@ -101,13 +140,25 @@ pub fn decide(
         || !valid(&peer.scope)
         || !valid(&peer.principal)
         || !valid(&request.command_id)
+        || !valid(&request.source.origin)
+        || !(1..=i64::MAX as u64).contains(&request.source.source_id)
         || request.revision_bytes.is_empty()
         || request.revision_bytes.len() > MAX_REQUEST
     {
         return Err(Error::Invalid);
     }
     let request_digest = digest(request, &peer.principal);
-    if let Some(prior) = lookup(&peer.scope, &peer.principal, &request.command_id) {
+    let key = ReceiptKey {
+        receiver: &peer.receiver,
+        scope: &peer.scope,
+        restore_epoch: peer.restore_epoch,
+        principal: &peer.principal,
+        command_id: &request.command_id,
+    };
+    if let Some(prior) = lookup(key)? {
+        if !(1..=frontier).contains(&prior.ordinal) {
+            return Err(Error::InconsistentReceipt);
+        }
         if prior.request_digest != request_digest {
             return Err(Error::Conflict);
         }
@@ -143,6 +194,11 @@ mod tests {
             command_id: "cmd".into(),
             expected_frontier: 4,
             revision_bytes: vec![1, 2],
+            source: RetainedSource {
+                origin: "origin".into(),
+                source_id: 9,
+                sha256: [21; 32],
+            },
         }
     }
     fn grant(b: &Binding) -> Grant {
@@ -178,26 +234,26 @@ mod tests {
         cases.push(g);
         for g in cases {
             assert_eq!(
-                decide(&b, &g, &r, 4, |_, _, _| panic!("forbidden lookup")),
+                decide(&b, &g, &r, 4, |_| panic!("forbidden lookup")),
                 Err(Error::Denied)
             );
         }
         let mut r = request();
         r.receiver = "other".into();
         assert_eq!(
-            decide(&b, &grant(&b), &r, 4, |_, _, _| panic!("forbidden lookup")),
+            decide(&b, &grant(&b), &r, 4, |_| panic!("forbidden lookup")),
             Err(Error::Denied)
         );
         let mut r = request();
         r.scope = "other".into();
         assert_eq!(
-            decide(&b, &grant(&b), &r, 4, |_, _, _| panic!("forbidden lookup")),
+            decide(&b, &grant(&b), &r, 4, |_| panic!("forbidden lookup")),
             Err(Error::Denied)
         );
         let mut r = request();
         r.restore_epoch += 1;
         assert_eq!(
-            decide(&b, &grant(&b), &r, 4, |_, _, _| panic!("forbidden lookup")),
+            decide(&b, &grant(&b), &r, 4, |_| panic!("forbidden lookup")),
             Err(Error::Denied)
         );
     }
@@ -208,7 +264,7 @@ mod tests {
         let Decision::Commit {
             request_digest,
             ordinal,
-        } = decide(&b, &grant(&b), &r, 4, |_, _, _| None).unwrap()
+        } = decide(&b, &grant(&b), &r, 4, |_| Ok(None)).unwrap()
         else {
             panic!("commit")
         };
@@ -220,34 +276,53 @@ mod tests {
             ordinal,
         };
         assert_eq!(
-            decide(
-                &regranted,
-                &grant(&regranted),
-                &r,
-                9,
-                |scope, principal, id| {
-                    assert_eq!((scope, principal, id), ("scope", "issuer", "cmd"));
-                    Some(prior.clone())
-                }
-            ),
+            decide(&regranted, &grant(&regranted), &r, 9, |key| {
+                assert_eq!(
+                    (
+                        key.receiver,
+                        key.scope,
+                        key.restore_epoch,
+                        key.principal,
+                        key.command_id
+                    ),
+                    ("receiver", "scope", 3, "issuer", "cmd")
+                );
+                Ok(Some(prior.clone()))
+            }),
             Ok(Decision::Replay(prior.clone()))
         );
         let mut changed = r.clone();
         changed.revision_bytes.push(3);
         assert_eq!(
-            decide(&regranted, &grant(&regranted), &changed, 9, |_, _, _| Some(
-                prior
-            )),
+            decide(&regranted, &grant(&regranted), &changed, 9, |_| Ok(Some(
+                prior.clone()
+            ))),
             Err(Error::Conflict)
         );
         assert_eq!(
-            decide(&b, &grant(&b), &r, 9, |_, _, _| None),
+            decide(&b, &grant(&b), &r, 9, |_| Ok(None)),
             Err(Error::StaleFrontier)
+        );
+        let mut other_source = r.clone();
+        other_source.source.sha256[0] ^= 1;
+        assert_eq!(
+            decide(&b, &grant(&b), &other_source, 9, |_| Ok(Some(
+                prior.clone()
+            ))),
+            Err(Error::Conflict)
+        );
+        assert_eq!(
+            decide(&b, &grant(&b), &r, 4, |_| Err(Error::ReceiptUnavailable)),
+            Err(Error::ReceiptUnavailable)
+        );
+        assert_eq!(
+            decide(&b, &grant(&b), &r, 4, |_| Ok(Some(prior))),
+            Err(Error::InconsistentReceipt)
         );
         let mut overflow = r.clone();
         overflow.expected_frontier = u64::MAX;
         assert_eq!(
-            decide(&b, &grant(&b), &overflow, u64::MAX, |_, _, _| None),
+            decide(&b, &grant(&b), &overflow, u64::MAX, |_| Ok(None)),
             Err(Error::Overflow)
         );
     }
