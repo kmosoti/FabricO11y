@@ -2718,7 +2718,7 @@ fn issued_frozen_snapshot_preserves_eight_case_cutoffs_after_reopen() {
         snapshot::UnknownReason,
     };
     use sha2::{Digest, Sha256};
-    use std::num::NonZeroU64;
+    use std::{collections::BTreeSet, num::NonZeroU64};
 
     const FREEZE: &str = "separate-snapshot-freeze-test-key";
     const CORPUS: &str = "separate-snapshot-corpus-test-key";
@@ -3097,7 +3097,7 @@ fn issued_frozen_snapshot_preserves_eight_case_cutoffs_after_reopen() {
         if error == "review contribution attribution mismatch")
     );
     let start_race = Barrier::new(3);
-    let (winner, retry, retry_token) = thread::scope(|scope| {
+    let (winner, alpha_won) = thread::scope(|scope| {
         let first = scope.spawn(|| {
             start_race.wait();
             submit(&address, ALPHA_REVIEW, &a)
@@ -3111,18 +3111,22 @@ fn issued_frozen_snapshot_preserves_eight_case_cutoffs_after_reopen() {
             (Response::EvidenceRecordIssued { receipt }, Response::Error { error })
                 if error == "stale issuer frontier" =>
             {
-                (receipt, b, BETA_REVIEW)
+                (receipt, true)
             }
             (Response::Error { error }, Response::EvidenceRecordIssued { receipt })
                 if error == "stale issuer frontier" =>
             {
-                (receipt, a, ALPHA_REVIEW)
+                (receipt, false)
             }
             other => panic!("unexpected review admission outcome: {other:?}"),
         }
     });
     assert_eq!(winner.ordinal, 4);
-    let mut retry = retry;
+    let (mut retry, retry_token) = if alpha_won {
+        (b, BETA_REVIEW)
+    } else {
+        (a, ALPHA_REVIEW)
+    };
     retry.expected_frontier = 4;
     assert!(matches!(submit(&address, retry_token, &retry),
         Response::EvidenceRecordIssued { receipt } if receipt.ordinal == 5));
