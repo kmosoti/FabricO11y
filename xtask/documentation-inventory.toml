@@ -320,6 +320,16 @@ semantic_directive = false
 historical_evidence = false
 
 [[files]]
+path = "frontend/pwa/README.md"
+classification = "maintained-prose"
+presentation_metadata = "none-found"
+machine_required_metadata = false
+fenced_examples = false
+license_notice = false
+semantic_directive = false
+historical_evidence = false
+
+[[files]]
 path = "knowledge/README.md"
 classification = "knowledge-index-and-guidance"
 presentation_metadata = "none-found"
@@ -571,6 +581,16 @@ historical_evidence = true
 
 [[files]]
 path = "knowledge/observations/O-0001-workstation-resource-postmortem.md"
+classification = "knowledge-record"
+presentation_metadata = "relocated-to-knowledge/records.toml"
+machine_required_metadata = true
+fenced_examples = false
+license_notice = false
+semantic_directive = false
+historical_evidence = true
+
+[[files]]
+path = "knowledge/decisions/D-0307-opt-in-public-shell.md"
 classification = "knowledge-record"
 presentation_metadata = "relocated-to-knowledge/records.toml"
 machine_required_metadata = true

@@ -625,3 +625,15 @@ date = 2026-11-28
 added_by = "agent"
 human_ratified = false
 related = ["D-0192"]
+
+
+[[records]]
+id = "D-0307"
+source_path = "knowledge/decisions/D-0307-opt-in-public-shell.md"
+title = "Opt-in public PWA shell"
+type = "decision"
+status = "proposed"
+date = 2026-11-28
+added_by = "agent"
+human_ratified = false
+related = ["D-0192", "D-0305"]
