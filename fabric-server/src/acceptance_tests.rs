@@ -2263,12 +2263,17 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
 
     const ISSUER: &str = "separate-corpus-issuer-test-key";
     const ROTATED: &str = "rotated-corpus-issuer-test-key";
+    const ROSTER_READER: &str = "separate-roster-reader-test-key";
+    const ROTATED_ROSTER_READER: &str = "rotated-roster-reader-test-key";
     let scratch = std::env::var_os("TMPDIR").map(PathBuf::from).unwrap();
     let root = tempfile::tempdir_in(scratch).unwrap();
     let config = config(root.path());
     let credential = root.path().join("issuer");
     fs::write(&credential, ISSUER).unwrap();
     fs::set_permissions(&credential, fs::Permissions::from_mode(0o600)).unwrap();
+    let roster_credential = root.path().join("roster-reader");
+    fs::write(&roster_credential, ROSTER_READER).unwrap();
+    fs::set_permissions(&roster_credential, fs::Permissions::from_mode(0o600)).unwrap();
     let mut profile = IssuerProvision {
         restore_epoch: 1,
         policy_sha256: [0x38; 32],
@@ -2301,7 +2306,13 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
                 allowed_origin: "origin".into(),
                 max_bytes: 1 << 16,
                 max_rows: 2,
-                principals: vec![],
+                principals: vec![IssuerPrincipal {
+                    name: "roster-reader".into(),
+                    credential_generation: 1,
+                    credential_file: roster_credential.clone(),
+                    can_submit_corpus: false,
+                    disclose_receipts: true,
+                }],
             },
         ],
     };
@@ -2512,6 +2523,8 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
     );
     profile.scopes[0].principals[0].credential_generation = 2;
     fs::write(&credential, ROTATED).unwrap();
+    profile.scopes[1].principals[0].credential_generation = 2;
+    fs::write(&roster_credential, ROTATED_ROSTER_READER).unwrap();
     let mut changed_roster = profile.clone();
     changed_roster.rosters[0].cases.push("c".into());
     assert!(Server::open_with_issuer(config.clone(), changed_roster).is_err());
