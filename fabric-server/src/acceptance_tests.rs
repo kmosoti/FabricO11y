@@ -2274,6 +2274,14 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
         policy_sha256: [0x38; 32],
         physical_reserve_bytes: 1 << 20,
         aggregate_bytes: 1 << 18,
+        rosters: vec![crate::issuer_config::IssuerRoster {
+            scope: "research".into(),
+            origin: "origin".into(),
+            producer: "producer".into(),
+            cluster_id: "cluster".into(),
+            version: 1,
+            cases: vec!["a".into(), "b".into()],
+        }],
         scopes: vec![IssuerScope {
             name: "research".into(),
             allowed_origin: "origin".into(),
@@ -2288,6 +2296,12 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
             }],
         }],
     };
+    let mut malformed = profile.clone();
+    malformed.rosters[0].cases.reverse();
+    assert!(Server::open_with_issuer(config.clone(), malformed).is_err());
+    let mut duplicate = profile.clone();
+    duplicate.rosters.push(duplicate.rosters[0].clone());
+    assert!(Server::open_with_issuer(config.clone(), duplicate).is_err());
     let mut aliased = profile.clone();
     aliased.scopes[0].principals[0].credential_file = config.reader_credential_file.clone();
     assert!(Server::open_with_issuer(config.clone(), aliased).is_err());
@@ -2301,6 +2315,14 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
         (address, stop, ledger, task)
     };
     let (address, stop, ledger, task) = start_issuer(&profile);
+    assert_eq!(
+        ledger
+            .lock()
+            .unwrap()
+            .test_read_issuer_roster(1, "research", "cluster", 1)
+            .unwrap(),
+        Some(profile.rosters[0].clone())
+    );
     let authority = match exchange(&address, READER, &Request::Progress) {
         Response::Progress { authority, .. } => authority,
         other => panic!("unexpected progress: {other:?}"),
@@ -2480,7 +2502,30 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
     );
     profile.scopes[0].principals[0].credential_generation = 2;
     fs::write(&credential, ROTATED).unwrap();
+    let mut changed_roster = profile.clone();
+    changed_roster.rosters[0].cases.push("c".into());
+    assert!(Server::open_with_issuer(config.clone(), changed_roster).is_err());
+    let mut next = profile.rosters[0].clone();
+    next.version = 2;
+    next.cases.push("c".into());
+    profile.rosters.push(next.clone());
     let (address, stop, ledger, task) = start_issuer(&profile);
+    assert_eq!(
+        ledger
+            .lock()
+            .unwrap()
+            .test_read_issuer_roster(1, "research", "cluster", 1)
+            .unwrap(),
+        Some(profile.rosters[0].clone())
+    );
+    assert_eq!(
+        ledger
+            .lock()
+            .unwrap()
+            .test_read_issuer_roster(1, "research", "cluster", 2)
+            .unwrap(),
+        Some(next)
+    );
     assert!(
         matches!(submit(&address, ROTATED, first), Response::CorpusRecordIssued { receipt } if receipt == saved)
     );

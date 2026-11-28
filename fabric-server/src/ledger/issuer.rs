@@ -2,7 +2,7 @@
 //! request adapter may supply a binding. The ledger always rechecks the grant.
 
 use super::{Ledger, RESERVE, err};
-use crate::issuer_config::{IssuerProvision, ProvisionedPrincipal};
+use crate::issuer_config::{IssuerProvision, IssuerRoster, ProvisionedPrincipal};
 use fabric::observation;
 use fabric_corpus::{RevisionBody, SourceClaim};
 use fabric_evidence::issuer::{
@@ -36,6 +36,12 @@ CREATE TABLE IF NOT EXISTS issuer_scope (
     frontier INTEGER NOT NULL DEFAULT 0 CHECK (frontier>=0),
     used_bytes INTEGER NOT NULL DEFAULT 0 CHECK (used_bytes>=0),
     PRIMARY KEY(epoch, name)
+) STRICT;
+CREATE TABLE IF NOT EXISTS issuer_roster (
+    epoch INTEGER NOT NULL, scope TEXT NOT NULL, cluster TEXT NOT NULL,
+    version INTEGER NOT NULL CHECK(version>0), origin TEXT NOT NULL,
+    producer TEXT NOT NULL, cases TEXT NOT NULL,
+    PRIMARY KEY(epoch,scope,cluster,version)
 ) STRICT;
 CREATE TABLE IF NOT EXISTS issuer_principal (
     epoch INTEGER NOT NULL,
@@ -134,7 +140,65 @@ fn has_reserved_room(
     Ok(())
 }
 
+fn roster_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+/// The caller owns the transaction and must supply the authorized epoch/scope.
+pub(crate) fn read_issuer_roster(
+    tx: &Transaction<'_>,
+    epoch: u64,
+    scope: &str,
+    cluster: &str,
+    version: u64,
+) -> Result<Option<IssuerRoster>, String> {
+    let row: Option<(String,String,String)> = tx.query_row("SELECT origin,producer,cases FROM issuer_roster WHERE epoch=?1 AND scope=?2 AND cluster=?3 AND version=?4", params![epoch,scope,cluster,version], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(err)?;
+    row.map(|(origin, producer, cases)| {
+        let cases: Vec<String> = serde_json::from_str(&cases).map_err(err)?;
+        let value = IssuerRoster {
+            scope: scope.into(),
+            origin,
+            producer,
+            cluster_id: cluster.into(),
+            version,
+            cases,
+        };
+        validate_roster(&value)?;
+        Ok(value)
+    })
+    .transpose()
+}
+fn validate_roster(roster: &IssuerRoster) -> Result<(), String> {
+    fabric_evidence::ReportScope::new(roster.origin.clone(), roster.producer.clone())
+        .map_err(|_| "invalid roster report scope")?;
+    if !roster_id(&roster.scope)
+        || !roster_id(&roster.cluster_id)
+        || roster.version == 0
+        || roster.version > i64::MAX as u64
+        || roster.cases.is_empty()
+        || roster.cases.len() > fabric_evidence::durable_snapshot::MAX_DURABLE_CASES
+        || roster.cases.iter().any(|s| !roster_id(s))
+        || roster.cases.windows(2).any(|w| w[0] >= w[1])
+    {
+        return Err("invalid issuer roster".into());
+    }
+    Ok(())
+}
+
 impl Ledger {
+    #[cfg(test)]
+    pub(crate) fn test_read_issuer_roster(
+        &mut self,
+        epoch: u64,
+        scope: &str,
+        cluster: &str,
+        version: u64,
+    ) -> Result<Option<IssuerRoster>, String> {
+        let tx = self.conn.transaction().map_err(err)?;
+        read_issuer_roster(&tx, epoch, scope, cluster, version)
+    }
     /// First profile keeps issuer epoch, policy and scope limits fixed, though
     /// the operator can rotate, regrant or remove principals at receiver open.
     pub(crate) fn provision_issuer(
@@ -204,6 +268,93 @@ impl Ledger {
                     params![requested.epoch, scope.name, scope.allowed_origin, scope.max_rows, scope.max_bytes],
                 ).map_err(err)?;
             }
+        }
+        if provision.rosters.len() > 256 {
+            return Err("issuer roster retention limit".into());
+        }
+        let mut seen = BTreeSet::new();
+        for roster in &provision.rosters {
+            validate_roster(roster)?;
+            if !seen.insert((&roster.scope, &roster.cluster_id, roster.version)) {
+                return Err("duplicate issuer roster".into());
+            }
+            let scope = provision
+                .scopes
+                .iter()
+                .find(|scope| scope.name == roster.scope)
+                .ok_or("roster scope not provisioned")?;
+            if scope.allowed_origin != roster.origin {
+                return Err("roster origin mismatch".into());
+            }
+            if let Some(old) = read_issuer_roster(
+                &tx,
+                requested.epoch,
+                &roster.scope,
+                &roster.cluster_id,
+                roster.version,
+            )? {
+                if old != *roster {
+                    return Err("issuer roster version changed".into());
+                }
+                continue;
+            }
+            let total_count: u64 = tx
+                .query_row("SELECT count(*) FROM issuer_roster", [], |r| r.get(0))
+                .map_err(err)?;
+            let scope_count: u64 = tx
+                .query_row(
+                    "SELECT count(*) FROM issuer_roster WHERE epoch=?1 AND scope=?2",
+                    params![requested.epoch, roster.scope],
+                    |r| r.get(0),
+                )
+                .map_err(err)?;
+            if total_count >= 256 || scope_count >= 32 {
+                return Err("issuer roster retention limit".into());
+            }
+            let cases = serde_json::to_string(&roster.cases).map_err(err)?;
+            let charge = (roster.scope.len()
+                + roster.cluster_id.len()
+                + roster.origin.len()
+                + roster.producer.len()
+                + cases.len()
+                + 8) as u64;
+            let used: u64 = tx
+                .query_row(
+                    "SELECT used_bytes FROM issuer_scope WHERE epoch=?1 AND name=?2",
+                    params![requested.epoch, roster.scope],
+                    |r| r.get(0),
+                )
+                .map_err(err)?;
+            let total: u64 = tx
+                .query_row(
+                    "SELECT coalesce(sum(used_bytes),0) FROM issuer_scope WHERE epoch=?1",
+                    [requested.epoch],
+                    |r| r.get(0),
+                )
+                .map_err(err)?;
+            if charge > scope.max_bytes.saturating_sub(used)
+                || charge > requested.aggregate.saturating_sub(total)
+            {
+                return Err("issuer roster capacity exhausted".into());
+            }
+            tx.execute(
+                "INSERT INTO issuer_roster VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    requested.epoch,
+                    roster.scope,
+                    roster.cluster_id,
+                    roster.version,
+                    roster.origin,
+                    roster.producer,
+                    cases
+                ],
+            )
+            .map_err(err)?;
+            tx.execute(
+                "UPDATE issuer_scope SET used_bytes=used_bytes+?1 WHERE epoch=?2 AND name=?3",
+                params![charge, requested.epoch, roster.scope],
+            )
+            .map_err(err)?;
         }
         let configured: BTreeSet<_> = principals
             .iter()
