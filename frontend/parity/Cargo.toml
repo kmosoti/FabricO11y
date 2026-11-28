@@ -11,3 +11,6 @@ crate-type = ["rlib", "cdylib"]
 fabric-app-core = { path = "../fabric-app-core" }
 fabric-query-contract = { path = "../../fabric-query-contract" }
 serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[lints]
+workspace = true

@@ -12,3 +12,6 @@ schemars = { version = "1", optional = true }
 
 [features]
 query-schema = ["dep:schemars"]
+
+[lints]
+workspace = true

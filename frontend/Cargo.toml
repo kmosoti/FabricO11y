@@ -2,3 +2,6 @@
 members = ["fabric-app-core", "fabric-ui-dom", "parity"]
 default-members = ["fabric-app-core"]
 resolver = "3"
+
+[workspace.lints.cargo]
+unused_dependencies = "deny"

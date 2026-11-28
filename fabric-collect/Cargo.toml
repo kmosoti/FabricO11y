@@ -21,3 +21,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 fabric-query = { path = "../fabric-query" }
 fabric-server = { path = "../fabric-server" }
 tempfile = "3"
+
+[lints]
+workspace = true

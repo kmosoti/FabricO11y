@@ -73,3 +73,6 @@ path = "fuzz_targets/causal_graph_and_wire.rs"
 test = false
 doc = false
 bench = false
+
+[lints.cargo]
+unused_dependencies = "deny"
