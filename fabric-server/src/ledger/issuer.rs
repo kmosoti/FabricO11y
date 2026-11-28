@@ -378,6 +378,65 @@ impl Ledger {
         tx.commit().map_err(err)?;
         Ok(receipt)
     }
+
+    pub(crate) fn read_issued_revision(
+        &mut self,
+        peer: &Binding,
+        request: &issuer::ReadRevision,
+    ) -> Result<issuer::RevisionReadback, String> {
+        if self.engine.is_some()
+            || self.authority != peer.receiver
+            || request.receiver != peer.receiver
+            || request.scope != peer.scope
+            || request.restore_epoch != peer.restore_epoch
+        {
+            return Err("issuer request denied".into());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(err)?;
+        let active = activation(&tx)?
+            .filter(|a| a.epoch == peer.restore_epoch)
+            .ok_or("issuer request denied")?;
+        let grant = current_grant(&tx, peer)?.ok_or("issuer request denied")?;
+        if grant.binding != *peer || !grant.disclose_receipts {
+            return Err("issuer request denied".into());
+        }
+        let result: Option<(Vec<u8>, String)> = tx
+            .query_row(
+                "SELECT body,receipt FROM issuer_revision
+             WHERE epoch=?1 AND scope=?2 AND revision_sha256=?3
+             AND length(body) BETWEEN 1 AND ?4 AND length(receipt) BETWEEN 1 AND 4096",
+                params![
+                    active.epoch,
+                    peer.scope,
+                    request.revision_sha256.as_slice(),
+                    issuer::MAX_REVISION_BYTES
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(err)?;
+        let (canonical_revision, saved) = result.ok_or("issuer revision unavailable")?;
+        let receipt: Receipt =
+            serde_json::from_str(&saved).map_err(|_| "issuer receipt unavailable")?;
+        let digest: [u8; 32] = Sha256::digest(&canonical_revision).into();
+        if digest != request.revision_sha256
+            || receipt.revision_sha256 != request.revision_sha256
+            || receipt.receiver != peer.receiver
+            || receipt.scope != peer.scope
+            || receipt.restore_epoch != active.epoch
+            || receipt.ordinal == 0
+            || receipt.policy_sha256.as_slice() != active.policy.as_slice()
+        {
+            return Err("issuer revision unavailable".into());
+        }
+        Ok(issuer::RevisionReadback {
+            receipt,
+            canonical_revision,
+        })
+    }
 }
 
 fn provision_principal(

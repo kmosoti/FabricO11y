@@ -270,17 +270,24 @@ fn canonical_revision_decode_and_parent_lookup_are_strict() {
     let first = [1; 32];
     let second = [2; 32];
     assert_eq!(
-        child.validate_parents(|id| if *id == first { Some(&original) } else { None }),
+        child.validate_parents(|id| if *id == first {
+            Some(original.object_id.as_str())
+        } else {
+            None
+        }),
         Err(Error::MissingParent(second))
     );
     let other = body("other");
     assert_eq!(
         child.validate_parents(|id| if *id == first {
-            Some(&original)
+            Some(original.object_id.as_str())
         } else {
-            Some(&other)
+            Some(other.object_id.as_str())
         }),
         Err(Error::ParentObjectMismatch(second))
     );
-    assert_eq!(child.validate_parents(|_| Some(&original)), Ok(()));
+    assert_eq!(
+        child.validate_parents(|_| Some(original.object_id.as_str())),
+        Ok(())
+    );
 }

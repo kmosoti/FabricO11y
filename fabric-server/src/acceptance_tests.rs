@@ -2258,7 +2258,7 @@ fn alert_inbox_real_serve_config_and_cli_process() {
 fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt() {
     use crate::issuer_config::{IssuerPrincipal, IssuerProvision, IssuerScope};
     use fabric_corpus::{Kind, RevisionBody, SourceClaim};
-    use fabric_evidence::issuer::{Request as Issue, RetainedSource};
+    use fabric_evidence::issuer::{ReadRevision, Request as Issue, RetainedSource};
     use std::collections::BTreeSet;
 
     const ISSUER: &str = "separate-corpus-issuer-test-key";
@@ -2440,6 +2440,18 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
         matches!(submit(&address, ISSUER, third), Response::CorpusRevisionIssued { receipt } if receipt.ordinal == 3)
     );
 
+    let read_revision = Request::ReadIssuedCorpusRevision {
+        request: ReadRevision {
+            receiver: authority.clone(),
+            scope: "research".into(),
+            restore_epoch: 1,
+            revision_sha256: saved.revision_sha256,
+        },
+    };
+    assert!(matches!(
+        exchange(&address, READER, &read_revision),
+        Response::Error { .. }
+    ));
     let mut revoked = profile.clone();
     revoked.scopes[0].principals.clear();
     ledger
@@ -2456,6 +2468,9 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
             matches!(submit(&address, ISSUER, probe), Response::Error { error } if error == "issuer request denied")
         );
     }
+    assert!(
+        matches!(exchange(&address, ISSUER, &read_revision), Response::Error { error } if error == "issuer request denied")
+    );
     stop.store(true, Ordering::SeqCst);
     task.join().unwrap();
     drop(ledger);
@@ -2470,6 +2485,10 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
     let (address, stop, ledger, task) = start_issuer(&profile);
     assert!(
         matches!(submit(&address, ROTATED, first), Response::CorpusRevisionIssued { receipt } if receipt == saved)
+    );
+    assert!(
+        matches!(exchange(&address, ROTATED, &read_revision), Response::IssuedCorpusRevision { readback }
+        if readback.receipt == saved && readback.canonical_revision == body.canonical_bytes().unwrap())
     );
     let fourth = command("fourth", 3, &revision("fourth", BTreeSet::new()));
     assert!(

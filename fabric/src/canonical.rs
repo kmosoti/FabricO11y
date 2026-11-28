@@ -302,6 +302,9 @@ pub enum Request {
     IssueCorpusRevision {
         request: fabric_evidence::issuer::Request,
     },
+    ReadIssuedCorpusRevision {
+        request: fabric_evidence::issuer::ReadRevision,
+    },
     Ingest {
         origin: String,
         records: Vec<ForwardRecord>,
@@ -456,6 +459,9 @@ pub struct AlertInboxEntry {
 pub enum Response {
     CorpusRevisionIssued {
         receipt: fabric_evidence::issuer::Receipt,
+    },
+    IssuedCorpusRevision {
+        readback: fabric_evidence::issuer::RevisionReadback,
     },
     Committed {
         authority: String,
