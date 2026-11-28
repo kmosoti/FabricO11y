@@ -86,14 +86,16 @@ pub(super) fn validate(
         binding.roster_version,
     )?
     .ok_or("issued roster unavailable")?;
-    let published_view = application(source)?;
+    let published_view = application(source)?
+        .encode_bounded()
+        .map_err(|_| "invalid retained frozen application encoding")?;
     let payload = frozen.payload();
     if receipt.ordinal > request.expected_frontier
         || receipt.roster_sha256 != binding.roster_record_sha256
         || roster.origin != request.source.origin
         || frozen.result().scope().origin() != roster.origin
         || frozen.result().scope().producer() != roster.producer
-        || frozen.result() != &published_view
+        || binding.snapshot_result != published_view
         || payload.definition != roster.definition
         || !payload.cases.iter().map(|case| &case.id).eq(&roster.cases)
     {
