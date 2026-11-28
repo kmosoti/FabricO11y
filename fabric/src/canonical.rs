@@ -299,10 +299,10 @@ pub struct PlanPage {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
-    IssueCorpusRecord {
+    IssueEvidenceRecord {
         request: fabric_evidence::issuer::Request,
     },
-    ReadIssuedCorpusRecord {
+    ReadIssuedEvidenceRecord {
         request: fabric_evidence::issuer::ReadRecord,
     },
     Ingest {
@@ -457,10 +457,10 @@ pub struct AlertInboxEntry {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Response {
-    CorpusRecordIssued {
+    EvidenceRecordIssued {
         receipt: fabric_evidence::issuer::Receipt,
     },
-    IssuedCorpusRecord {
+    IssuedEvidenceRecord {
         readback: fabric_evidence::issuer::RecordReadback,
     },
     Committed {

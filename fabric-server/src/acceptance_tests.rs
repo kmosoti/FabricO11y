@@ -1323,6 +1323,26 @@ fn scoped_cursor_survives_restart_and_hints_coalesce() {
     server.join().unwrap();
 }
 
+fn issuer_snapshot_definition() -> fabric_evidence::durable_snapshot::Definition {
+    use fabric_evidence::evidence_manifest::{
+        DigestAlgorithm, DigestClaim, DigestRepresentation, ImmutableReference,
+    };
+    let reference = |id: &str, digit: &str| ImmutableReference {
+        id: id.into(),
+        digest: DigestClaim {
+            algorithm: DigestAlgorithm::Sha256,
+            representation: DigestRepresentation::ExactBytes,
+            hex: digit.repeat(64),
+        },
+    };
+    fabric_evidence::durable_snapshot::Definition {
+        evaluator: reference("snapshot-evaluator-v1", "a"),
+        configuration: reference("snapshot-configuration-v1", "b"),
+        unit: "count".into(),
+        aggregation: fabric_evidence::snapshot::Aggregation::Count,
+    }
+}
+
 #[test]
 fn canonical_admission_overload_refuses_without_advancing_custody() {
     let root = tempfile::tempdir().unwrap();
@@ -2258,7 +2278,7 @@ fn alert_inbox_real_serve_config_and_cli_process() {
 fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt() {
     use crate::issuer_config::{IssuerPrincipal, IssuerProvision, IssuerScope};
     use fabric_corpus::{Attestation, Kind, Predicate, Relation, RevisionBody, SourceClaim};
-    use fabric_evidence::issuer::{CorpusKind, ReadRecord, Request as Issue, RetainedSource};
+    use fabric_evidence::issuer::{ReadRecord, RecordKind, Request as Issue, RetainedSource};
     use std::collections::BTreeSet;
 
     const ISSUER: &str = "separate-corpus-issuer-test-key";
@@ -2286,6 +2306,7 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
             cluster_id: "cluster".into(),
             version: 1,
             cases: vec!["a".into(), "b".into()],
+            definition: issuer_snapshot_definition(),
         }],
         scopes: vec![
             IssuerScope {
@@ -2298,6 +2319,7 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
                     credential_generation: 1,
                     credential_file: credential.clone(),
                     can_submit_corpus: true,
+                    can_freeze_snapshot: false,
                     disclose_receipts: true,
                 }],
             },
@@ -2311,6 +2333,7 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
                     credential_generation: 1,
                     credential_file: roster_credential.clone(),
                     can_submit_corpus: false,
+                    can_freeze_snapshot: false,
                     disclose_receipts: true,
                 }],
             },
@@ -2376,7 +2399,7 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
         extensions: BTreeMap::new(),
     };
     let command = |id: &str, frontier, body: &RevisionBody| Issue {
-        kind: CorpusKind::Revision,
+        kind: RecordKind::Revision,
         receiver: authority.clone(),
         scope: "research".into(),
         restore_epoch: 1,
@@ -2389,8 +2412,9 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
             sha256: source_sha256,
         },
     };
-    let submit =
-        |addr: &str, token, request| exchange(addr, token, &Request::IssueCorpusRecord { request });
+    let submit = |addr: &str, token, request| {
+        exchange(addr, token, &Request::IssueEvidenceRecord { request })
+    };
     let body = revision("initial", BTreeSet::new());
     let first = command("initial", 0, &body);
     for credential in [READER, NODE, WRITER] {
@@ -2431,7 +2455,7 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
         Response::Error { .. }
     ));
     let saved = match submit(&address, ISSUER, first.clone()) {
-        Response::CorpusRecordIssued { receipt } => receipt,
+        Response::EvidenceRecordIssued { receipt } => receipt,
         other => panic!("expected original receipt: {other:?}"),
     };
     assert_eq!(saved.ordinal, 1);
@@ -2455,7 +2479,7 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
     let mut refused = 0;
     for candidate in candidates {
         match candidate.join().unwrap() {
-            Response::CorpusRecordIssued { receipt } if receipt.ordinal == 2 => accepted += 1,
+            Response::EvidenceRecordIssued { receipt } if receipt.ordinal == 2 => accepted += 1,
             Response::Error { error } if error == "stale issuer frontier" => refused += 1,
             other => panic!("unexpected concurrent result: {other:?}"),
         }
@@ -2476,12 +2500,12 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
     );
     fs::remove_file(obstacle).unwrap();
     assert!(
-        matches!(submit(&address, ISSUER, third), Response::CorpusRecordIssued { receipt } if receipt.ordinal == 3)
+        matches!(submit(&address, ISSUER, third), Response::EvidenceRecordIssued { receipt } if receipt.ordinal == 3)
     );
 
-    let read_revision = Request::ReadIssuedCorpusRecord {
+    let read_revision = Request::ReadIssuedEvidenceRecord {
         request: ReadRecord {
-            kind: CorpusKind::Revision,
+            kind: RecordKind::Revision,
             ordinal: saved.ordinal,
             receiver: authority.clone(),
             scope: "research".into(),
@@ -2558,10 +2582,10 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
         );
     }
     assert!(
-        matches!(submit(&address, ROTATED, first), Response::CorpusRecordIssued { receipt } if receipt == saved)
+        matches!(submit(&address, ROTATED, first), Response::EvidenceRecordIssued { receipt } if receipt == saved)
     );
     assert!(
-        matches!(exchange(&address, ROTATED, &read_revision), Response::IssuedCorpusRecord { readback }
+        matches!(exchange(&address, ROTATED, &read_revision), Response::IssuedEvidenceRecord { readback }
         if readback.receipt == saved && readback.canonical_record == body.canonical_bytes().unwrap())
     );
     let mut altered = saved.clone();
@@ -2599,7 +2623,7 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
         ..command(id, frontier, &body)
     };
     let forged_relation = corpus_command(
-        CorpusKind::Relation,
+        RecordKind::Relation,
         "relation",
         3,
         relation.canonical_bytes().unwrap(),
@@ -2609,14 +2633,14 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
     );
     relation.attributed_to = "reviewer".into();
     let accepted_relation = corpus_command(
-        CorpusKind::Relation,
+        RecordKind::Relation,
         "relation",
         3,
         relation.canonical_bytes().unwrap(),
     );
     assert!(
-        matches!(submit(&address, ROTATED, accepted_relation), Response::CorpusRecordIssued { receipt }
-        if receipt.ordinal == 4 && receipt.kind == CorpusKind::Relation && receipt.record_sha256 == relation.digest().unwrap())
+        matches!(submit(&address, ROTATED, accepted_relation), Response::EvidenceRecordIssued { receipt }
+        if receipt.ordinal == 4 && receipt.kind == RecordKind::Relation && receipt.record_sha256 == relation.digest().unwrap())
     );
 
     let mut attestation = Attestation {
@@ -2625,7 +2649,7 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
         statement: "Synthetic review".into(),
     };
     let unavailable = corpus_command(
-        CorpusKind::Attestation,
+        RecordKind::Attestation,
         "attestation",
         4,
         attestation.canonical_bytes().unwrap(),
@@ -2637,14 +2661,14 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
     let statement = attestation.canonical_bytes().unwrap();
     let statement_sha256: [u8; 32] = Sha256::digest(&statement).into();
     for (id, frontier) in [("attestation", 4), ("another-attestation", 5)] {
-        let accepted = corpus_command(CorpusKind::Attestation, id, frontier, statement.clone());
+        let accepted = corpus_command(RecordKind::Attestation, id, frontier, statement.clone());
         assert!(
-            matches!(submit(&address, ROTATED, accepted), Response::CorpusRecordIssued { receipt }
-            if receipt.ordinal == frontier + 1 && receipt.kind == CorpusKind::Attestation && receipt.record_sha256 == statement_sha256)
+            matches!(submit(&address, ROTATED, accepted), Response::EvidenceRecordIssued { receipt }
+            if receipt.ordinal == frontier + 1 && receipt.kind == RecordKind::Attestation && receipt.record_sha256 == statement_sha256)
         );
-        let read = Request::ReadIssuedCorpusRecord {
+        let read = Request::ReadIssuedEvidenceRecord {
             request: ReadRecord {
-                kind: CorpusKind::Attestation,
+                kind: RecordKind::Attestation,
                 ordinal: frontier + 1,
                 receiver: authority.clone(),
                 scope: "research".into(),
@@ -2653,7 +2677,7 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
             },
         };
         assert!(
-            matches!(exchange(&address, ROTATED, &read), Response::IssuedCorpusRecord { readback }
+            matches!(exchange(&address, ROTATED, &read), Response::IssuedEvidenceRecord { readback }
             if readback.receipt.command_id == id && readback.canonical_record == statement)
         );
     }
@@ -2664,4 +2688,343 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
     stop.store(true, Ordering::SeqCst);
     task.join().unwrap();
     drop(ledger);
+}
+
+#[test]
+fn issued_frozen_snapshot_preserves_eight_case_cutoffs_after_reopen() {
+    use crate::issuer_config::{IssuerPrincipal, IssuerProvision, IssuerRoster, IssuerScope};
+    use fabric_evidence::{
+        ApplicationResult, ReportScope,
+        durable_snapshot::{
+            ApplicationReference, CASE_MEASUREMENT_SCHEMA, Case, CaseEvidence, Cutoff,
+            DurableSnapshot, Payload, ReportId,
+        },
+        evidence_manifest::{
+            ClockProvenance, DigestAlgorithm, DigestClaim, DigestRepresentation,
+            ImmutableReference, ProvenancedTime,
+        },
+        issuer::{
+            FrozenSnapshotBinding, KnownSource, ReadRecord, RecordKind, Request as Issue,
+            RetainedSource, SnapshotParent,
+        },
+        snapshot::UnknownReason,
+    };
+    use sha2::{Digest, Sha256};
+    use std::num::NonZeroU64;
+
+    const FREEZE: &str = "separate-snapshot-freeze-test-key";
+    const CORPUS: &str = "separate-snapshot-corpus-test-key";
+    let scratch = std::env::var_os("TMPDIR").map(PathBuf::from).unwrap();
+    let root = tempfile::tempdir_in(scratch).unwrap();
+    let config = config(root.path());
+    let grant = |name: &str, token: &str, corpus: bool| {
+        let path = root.path().join(name);
+        fs::write(&path, token).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        IssuerPrincipal {
+            name: name.into(),
+            credential_generation: 1,
+            credential_file: path,
+            can_submit_corpus: corpus,
+            can_freeze_snapshot: !corpus,
+            disclose_receipts: true,
+        }
+    };
+    let roster = IssuerRoster {
+        scope: "investigation".into(),
+        origin: "origin".into(),
+        producer: "snapshot-writer".into(),
+        cluster_id: "eight-cases".into(),
+        version: 1,
+        cases: (1..=8).map(|n| format!("case-{n:02}")).collect(),
+        definition: issuer_snapshot_definition(),
+    };
+    let profile = IssuerProvision {
+        restore_epoch: 1,
+        policy_sha256: [0x3a; 32],
+        physical_reserve_bytes: 1 << 20,
+        aggregate_bytes: 1 << 18,
+        rosters: vec![roster.clone()],
+        scopes: vec![IssuerScope {
+            name: roster.scope.clone(),
+            allowed_origin: roster.origin.clone(),
+            max_bytes: 1 << 17,
+            max_rows: 8,
+            principals: vec![
+                grant("freezer", FREEZE, false),
+                grant("submitter", CORPUS, true),
+            ],
+        }],
+    };
+    let start = || {
+        let server = Server::open_with_issuer(config.clone(), profile.clone()).unwrap();
+        let address = server.address();
+        let stop = server.stop_handle();
+        let ledger = server.ledger.clone();
+        let worker = thread::spawn(move || server.serve().unwrap());
+        (address, stop, worker, ledger)
+    };
+    let (address, stop, worker, ledger) = start();
+    let authority = match exchange(&address, READER, &Request::Progress) {
+        Response::Progress { authority, .. } => authority,
+        other => panic!("unexpected progress: {other:?}"),
+    };
+    let (_, roster_receipt) = ledger
+        .lock()
+        .unwrap()
+        .test_read_issuer_roster(1, &roster.scope, &roster.cluster_id, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(roster_receipt.ordinal, 1);
+    let scope = ReportScope::new(roster.origin.clone(), roster.producer.clone()).unwrap();
+    let report = |n: u64| format!("00000000-0000-4000-8000-{n:012x}");
+    let time = |id: u64| ProvenancedTime {
+        unix_ms: id as i64,
+        clock: ClockProvenance {
+            clock_id: "observation-timestamp".into(),
+            source: roster.producer.clone(),
+            uncertainty_ms: None,
+        },
+    };
+    let canonical_source = format!(
+        "fabric-canonical-source-frontier-v1\0{}\0{}",
+        authority, roster.origin
+    );
+    let cutoff_source = ImmutableReference {
+        id: "canonical-source-frontier-v1".into(),
+        digest: DigestClaim {
+            algorithm: DigestAlgorithm::Sha256,
+            representation: DigestRepresentation::ExactBytes,
+            hex: format!("{:x}", Sha256::digest(canonical_source.as_bytes())),
+        },
+    };
+    let publish = |id: u64, result: &ApplicationResult| {
+        let mut fields = serde_json::Map::new();
+        fields.insert(
+            "fabrico11y.application_result.v1".into(),
+            serde_json::from_slice(&result.encode_bounded().unwrap()).unwrap(),
+        );
+        let raw = serde_json::to_string(&ObservationV3 {
+            version: observation::VERSION_V3,
+            registry: observation::REGISTRY_V3.into(),
+            context: fabric::run::RunContext {
+                run_id: report(100),
+            },
+            identity: Identity {
+                producer: roster.producer.clone(),
+                generation: "snapshot-fixture".into(),
+                sequence: id,
+            },
+            timestamp_ns: id * 1_000_000,
+            resource: "frozen-snapshot-fixture".into(),
+            data: Data::JsonLog { fields },
+        })
+        .unwrap();
+        let sha256 = Sha256::digest(raw.as_bytes()).into();
+        let request = Request::Ingest {
+            origin: roster.origin.clone(),
+            records: vec![ForwardRecord { source_id: id, raw }],
+        };
+        assert!(
+            matches!(exchange(&address, NODE, &request), Response::Committed { through, .. } if through == id)
+        );
+        RetainedSource {
+            origin: roster.origin.clone(),
+            source_id: id,
+            sha256,
+        }
+    };
+    let mut observed = BTreeMap::new();
+    let publish_case = |case: usize, source_id: u64| {
+        let case_id = roster.cases[case - 1].clone();
+        let exact = !matches!(case, 4 | 7);
+        let artifact = serde_json::json!({
+            "schema": CASE_MEASUREMENT_SCHEMA, "case_id": case_id, "definition": roster.definition,
+            "value": case, "exact": exact,
+        });
+        let result = ApplicationResult::new(
+            scope.clone(),
+            report(source_id),
+            None,
+            CASE_MEASUREMENT_SCHEMA.into(),
+            time(source_id),
+            &serde_json::to_vec(&artifact).unwrap(),
+        )
+        .unwrap();
+        (case_id, (publish(source_id, &result), result))
+    };
+    for case in 1..=4 {
+        let (name, item) = publish_case(case, case as u64);
+        observed.insert(name, item);
+    }
+    let freeze = |source_id: u64,
+                  cutoff: u64,
+                  records: &BTreeMap<String, (RetainedSource, ApplicationResult)>,
+                  parent: Option<(&DurableSnapshot, SnapshotParent)>| {
+        let known_sources = roster
+            .cases
+            .iter()
+            .filter_map(|id| {
+                records.get(id).map(|(raw, _)| KnownSource {
+                    case_id: id.clone(),
+                    raw_sha256: raw.sha256,
+                })
+            })
+            .collect();
+        let cases = roster
+            .cases
+            .iter()
+            .map(|id| Case {
+                id: id.clone(),
+                evidence: records
+                    .get(id)
+                    .map(|(raw, result)| CaseEvidence::Known {
+                        reference: ApplicationReference {
+                            report_id: ReportId::new(result.report_id().into()).unwrap(),
+                            payload_digest: result.application_payload_digest().clone(),
+                            expected_source_id: NonZeroU64::new(raw.source_id),
+                        },
+                    })
+                    .unwrap_or(CaseEvidence::Unknown {
+                        reason: UnknownReason::Unavailable,
+                    }),
+            })
+            .collect();
+        let payload = Payload::new(
+            Cutoff {
+                source: cutoff_source.clone(),
+                ordinal: cutoff,
+                time: time(cutoff),
+            },
+            roster.definition.clone(),
+            cases,
+            parent
+                .as_ref()
+                .map(|(prior, _)| prior.result().application_payload_digest().clone()),
+        )
+        .unwrap();
+        let view = DurableSnapshot::create(
+            scope.clone(),
+            report(source_id),
+            parent
+                .as_ref()
+                .map(|(prior, _)| prior.result().report_id().to_owned()),
+            time(source_id),
+            payload,
+        )
+        .unwrap();
+        let body = FrozenSnapshotBinding {
+            roster_cluster: roster.cluster_id.clone(),
+            roster_version: 1,
+            roster_record_sha256: roster_receipt.roster_sha256,
+            parent: parent.map(|(_, parent)| parent),
+            known_sources,
+            snapshot_result: view.result().encode_bounded().unwrap(),
+        };
+        let source = publish(source_id, view.result());
+        (view, source, body)
+    };
+    let command = |body: &FrozenSnapshotBinding, source: RetainedSource, frontier: u64| Issue {
+        kind: RecordKind::FrozenSnapshot,
+        receiver: authority.clone(),
+        scope: roster.scope.clone(),
+        restore_epoch: 1,
+        command_id: format!("freeze-{}", source.source_id),
+        expected_frontier: frontier,
+        canonical_record: body.encode().unwrap(),
+        source,
+    };
+    let submit = |address: &str, token: &str, request: &Issue| {
+        exchange(
+            address,
+            token,
+            &Request::IssueEvidenceRecord {
+                request: request.clone(),
+            },
+        )
+    };
+    let (initial, initial_raw, initial_binding) = freeze(5, 4, &observed, None);
+    let first = command(&initial_binding, initial_raw.clone(), 1);
+    assert!(
+        matches!(submit(&address, CORPUS, &first), Response::Error { error } if error == "issuer request denied")
+    );
+    let mut wrong = initial_binding.clone();
+    wrong.known_sources[0].raw_sha256 = [99; 32];
+    assert!(
+        matches!(submit(&address, FREEZE, &command(&wrong, initial_raw.clone(), 1)),
+        Response::Error { error } if error == "frozen case source digest mismatch")
+    );
+    wrong = initial_binding.clone();
+    wrong.roster_version = 2;
+    assert!(
+        matches!(submit(&address, FREEZE, &command(&wrong, initial_raw, 1)),
+        Response::Error { error } if error == "issued roster unavailable")
+    );
+    let Response::EvidenceRecordIssued { receipt: original } = submit(&address, FREEZE, &first)
+    else {
+        panic!("failed to issue initial view");
+    };
+    assert_eq!(original.ordinal, 2);
+    for case in 5..=7 {
+        let (name, item) = publish_case(case, (case + 1) as u64);
+        observed.insert(name, item);
+    }
+    let parent = SnapshotParent {
+        ordinal: original.ordinal,
+        record_sha256: original.record_sha256,
+    };
+    let (supplement, supplement_raw, supplement_binding) =
+        freeze(9, 8, &observed, Some((&initial, parent)));
+    let mut wrong = supplement_binding.clone();
+    wrong.parent.as_mut().unwrap().record_sha256 = [99; 32];
+    assert!(matches!(
+        submit(
+            &address,
+            FREEZE,
+            &command(&wrong, supplement_raw.clone(), 2)
+        ),
+        Response::Error { .. }
+    ));
+    let next = command(&supplement_binding, supplement_raw, 2);
+    let Response::EvidenceRecordIssued { receipt: updated } = submit(&address, FREEZE, &next)
+    else {
+        panic!("failed to issue separate supplement");
+    };
+    assert_eq!(updated.ordinal, 3);
+    assert_eq!(initial.payload().cases.len(), 8);
+    assert_eq!(supplement.payload().cases.len(), 8);
+    assert_eq!(initial_binding.known_sources.len(), 4);
+    assert_eq!(supplement_binding.known_sources.len(), 7);
+    let read = Request::ReadIssuedEvidenceRecord {
+        request: ReadRecord {
+            kind: RecordKind::FrozenSnapshot,
+            ordinal: original.ordinal,
+            receiver: authority.clone(),
+            scope: roster.scope.clone(),
+            restore_epoch: 1,
+            record_sha256: original.record_sha256,
+        },
+    };
+    stop.store(true, Ordering::Release);
+    worker.join().unwrap();
+    drop(ledger);
+    let (address, stop, worker, _) = start();
+    assert!(
+        matches!(submit(&address, FREEZE, &first), Response::EvidenceRecordIssued { receipt } if receipt == original)
+    );
+    let Response::IssuedEvidenceRecord { readback } = exchange(&address, FREEZE, &read) else {
+        panic!("failed to read initial view after restart");
+    };
+    assert_eq!(readback.receipt, original);
+    assert_eq!(readback.canonical_record, first.canonical_record);
+    assert_eq!(
+        FrozenSnapshotBinding::decode(&readback.canonical_record).unwrap(),
+        initial_binding
+    );
+    assert!(matches!(
+        exchange(&address, NODE, &read),
+        Response::Error { .. }
+    ));
+    stop.store(true, Ordering::Release);
+    worker.join().unwrap();
 }
