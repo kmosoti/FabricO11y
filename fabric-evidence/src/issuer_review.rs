@@ -23,8 +23,8 @@ pub struct ReviewHandoff {
     pub records: Vec<RecordReadback>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
 /// A verified historical selection at an explicit issued decision ordinal.
+#[derive(Clone, Debug)]
 pub struct VerifiedReviewHandoff {
     handoff: ReviewHandoff,
     initial: crate::issuer::FrozenSnapshotBinding,
