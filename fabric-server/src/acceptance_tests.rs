@@ -2719,7 +2719,9 @@ fn issued_frozen_snapshot_preserves_eight_case_cutoffs_after_reopen() {
             FrozenSnapshotBinding, KnownSource, ReadRecord, RecordKind, Request as Issue,
             RetainedSource, SnapshotParent,
         },
-        issuer_review::{self, IssuedRef, ProposalAcceptance, ReviewContribution, ReviewSeal},
+        issuer_review::{
+            self, IssuedRef, ProposalAcceptance, ReviewContribution, ReviewHandoff, ReviewSeal,
+        },
         snapshot::UnknownReason,
     };
     use sha2::{Digest, Sha256};
@@ -3408,6 +3410,186 @@ fn issued_frozen_snapshot_preserves_eight_case_cutoffs_after_reopen() {
         assert_eq!(&readback.receipt, receipt);
         assert_eq!(readback.canonical_record, expected.canonical_record);
     }
+    // Construct an inert portable graph from exact receiver readbacks, then
+    // independently reauthorize every receipt through the live TCP endpoint.
+    let handoff_receipts = [
+        &original,
+        &updated,
+        &winner,
+        &alternate,
+        &dissent_receipt,
+        &first_seal_receipt,
+        &original_decision_receipt,
+        &new_proposal,
+        &reopened_receipt,
+        &latest,
+    ];
+    let mut readbacks = Vec::new();
+    for receipt in handoff_receipts {
+        let Response::IssuedEvidenceRecord { readback } =
+            exchange(&address, BETA_REVIEW, &read_review(receipt))
+        else {
+            panic!("authorized handoff reader could not fetch exact receipt");
+        };
+        readbacks.push(readback);
+    }
+    let handoff = ReviewHandoff {
+        version: 1,
+        receiver: authority.clone(),
+        scope: roster.scope.clone(),
+        restore_epoch: 1,
+        initial: IssuedRef::from(&original),
+        supplement: IssuedRef::from(&updated),
+        decision: IssuedRef::from(&latest),
+        records: readbacks,
+    };
+    let portable = issuer_review::export_handoff(&handoff).unwrap();
+    let portable_digest: [u8; 32] = Sha256::digest(&portable).into();
+    let verified = issuer_review::verify_handoff(&portable, portable_digest, |request| {
+        match exchange(
+            &address,
+            BETA_REVIEW,
+            &Request::ReadIssuedEvidenceRecord { request },
+        ) {
+            Response::IssuedEvidenceRecord { readback } => Ok(readback),
+            _ => Err(fabric_evidence::issuer::Error::Denied),
+        }
+    })
+    .unwrap();
+    assert_eq!(
+        verified.initial().snapshot_result,
+        initial_binding.snapshot_result
+    );
+    assert_eq!(
+        verified.supplement().snapshot_result,
+        supplement_binding.snapshot_result
+    );
+    let decoded_initial = DurableSnapshot::from_result(
+        ApplicationResult::decode_bounded(&verified.initial().snapshot_result).unwrap(),
+    )
+    .unwrap();
+    let decoded_supplement = DurableSnapshot::from_result(
+        ApplicationResult::decode_bounded(&verified.supplement().snapshot_result).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(decoded_initial.payload().cutoff, initial.payload().cutoff);
+    assert_eq!(
+        decoded_supplement.payload().cutoff,
+        supplement.payload().cutoff
+    );
+    assert_eq!(decoded_initial.payload().cases.len(), 8);
+    assert_eq!(decoded_supplement.payload().cases.len(), 8);
+    assert_eq!(verified.seals().len(), 2);
+    assert!(
+        verified
+            .seals()
+            .iter()
+            .all(|seal| seal.objections == vec![IssuedRef::from(&dissent_receipt)])
+    );
+    assert_eq!(verified.decision().seal, IssuedRef::from(&reopened_receipt));
+    let dissent_verified = verified
+        .handoff()
+        .records
+        .iter()
+        .find(|r| r.receipt == dissent_receipt)
+        .unwrap();
+    let dissent_binding: ReviewContribution =
+        issuer_review::decode(&dissent_verified.canonical_record).unwrap();
+    let dissent_content = decode_contribution(&dissent_binding.contribution).unwrap();
+    assert_eq!(dissent_content.team, Some(TeamId([42; 32])));
+    assert_eq!(dissent_content.kind, dissent_kind);
+    if let Some(path) = std::env::var_os("FABRIC_TEST_REVIEW_HANDOFF_PATH") {
+        use std::fs::OpenOptions;
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap();
+        output.write_all(&portable).unwrap();
+        output.sync_all().unwrap();
+    }
+    let mut tampered = portable.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 1;
+    assert!(
+        issuer_review::verify_handoff(&tampered, portable_digest, |_| {
+            panic!("tampered portable bytes must fail before authority lookup")
+        })
+        .is_err()
+    );
+    let mut omitted = handoff.clone();
+    omitted
+        .records
+        .retain(|record| record.receipt != dissent_receipt);
+    let omitted_bytes = issuer_review::export_handoff(&omitted).unwrap();
+    assert!(
+        issuer_review::verify_handoff(
+            &omitted_bytes,
+            Sha256::digest(&omitted_bytes).into(),
+            |_| { panic!("an incomplete sealed review graph must fail before authority lookup") }
+        )
+        .is_err()
+    );
+    assert!(
+        issuer_review::verify_handoff(&portable, portable_digest, |request| {
+            match exchange(
+                &address,
+                NODE,
+                &Request::ReadIssuedEvidenceRecord { request },
+            ) {
+                Response::IssuedEvidenceRecord { readback } => Ok(readback),
+                _ => Err(fabric_evidence::issuer::Error::Denied),
+            }
+        })
+        .is_err()
+    );
+    let mut aliased = handoff.clone();
+    aliased.records[4].receipt.principal = "other-principal".into();
+    let aliased_bytes = issuer_review::export_handoff(&aliased).unwrap();
+    assert!(
+        issuer_review::verify_handoff(
+            &aliased_bytes,
+            Sha256::digest(&aliased_bytes).into(),
+            |request| {
+                match exchange(
+                    &address,
+                    BETA_REVIEW,
+                    &Request::ReadIssuedEvidenceRecord { request },
+                ) {
+                    Response::IssuedEvidenceRecord { readback } => Ok(readback),
+                    _ => Err(fabric_evidence::issuer::Error::Denied),
+                }
+            }
+        )
+        .is_err()
+    );
+    let mut wrong_epoch = handoff.clone();
+    wrong_epoch.restore_epoch = 2;
+    wrong_epoch
+        .records
+        .iter_mut()
+        .for_each(|r| r.receipt.restore_epoch = 2);
+    let wrong_epoch_bytes = issuer_review::export_handoff(&wrong_epoch).unwrap();
+    assert!(
+        issuer_review::verify_handoff(
+            &wrong_epoch_bytes,
+            Sha256::digest(&wrong_epoch_bytes).into(),
+            |request| {
+                match exchange(
+                    &address,
+                    BETA_REVIEW,
+                    &Request::ReadIssuedEvidenceRecord { request },
+                ) {
+                    Response::IssuedEvidenceRecord { readback } => Ok(readback),
+                    _ => Err(fabric_evidence::issuer::Error::Denied),
+                }
+            }
+        )
+        .is_err()
+    );
     stop.store(true, Ordering::Release);
     worker.join().unwrap();
 }
