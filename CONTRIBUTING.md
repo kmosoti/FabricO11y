@@ -126,6 +126,20 @@ See the [Cargo resolver configuration](https://doc.rust-lang.org/cargo/reference
 and the [verifier and dependency-policy evidence](knowledge/observations/O-0294-product-verifier-and-dependency-policy.md)
 for their measured scope.
 
+### Direct dependency usage
+
+Cargo's unused dependency lint is required for the direct normal and build
+dependencies of selected packages. Use the pinned Cargo toolchain and check
+all members of each workspace. Compile target-specific code for the target
+under review, including the Wasm frontend target. Removing a dependency can
+change versions, features or other build targets. Compare the lock and feature
+graph and run the affected tests before removing it.
+
+The lint covers the selected package set and dependency tables of the command.
+It does not cover development dependency usage. Fuzz and proof toolchains retain
+their separate compiler pins, and attribute their own checks to the toolchain
+that invoked them. A lint result does not establish advisory or license policy.
+
 ### Optional frontend changes
 
 Follow [D-0192](knowledge/decisions/D-0192-optional-frontend.md) for the

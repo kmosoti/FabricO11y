@@ -29,3 +29,6 @@ deployment-qualification = []
 [[test]]
 name = "deployment_profiles"
 required-features = ["deployment-qualification"]
+
+[lints]
+workspace = true

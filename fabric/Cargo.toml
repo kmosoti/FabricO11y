@@ -43,3 +43,6 @@ harness = false
 [[bench]]
 name = "query_dispatch_dyn"
 harness = false
+
+[lints]
+workspace = true
