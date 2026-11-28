@@ -5,7 +5,9 @@ use super::{Ledger, RESERVE, err};
 use crate::issuer_config::{IssuerProvision, ProvisionedPrincipal};
 use fabric::observation;
 use fabric_corpus::{RevisionBody, SourceClaim};
-use fabric_evidence::issuer::{self, Binding, Decision, Grant, Prior, Receipt, Request};
+use fabric_evidence::issuer::{
+    self, Binding, CorpusKind, Decision, Grant, Prior, Receipt, Request,
+};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,21 +48,23 @@ CREATE TABLE IF NOT EXISTS issuer_principal (
     can_disclose INTEGER NOT NULL CHECK (can_disclose IN (0,1)),
     PRIMARY KEY(epoch, principal)
 ) STRICT;
-CREATE TABLE IF NOT EXISTS issuer_revision (
+CREATE TABLE IF NOT EXISTS issuer_record (
     epoch INTEGER NOT NULL,
     scope TEXT NOT NULL,
     ordinal INTEGER NOT NULL CHECK (ordinal>0),
+    kind INTEGER NOT NULL CHECK (kind IN (1,2,3)),
     principal TEXT NOT NULL,
     command_id TEXT NOT NULL,
     request_sha256 BLOB NOT NULL CHECK (length(request_sha256)=32),
-    revision_sha256 BLOB NOT NULL CHECK (length(revision_sha256)=32),
-    object_id TEXT NOT NULL,
+    record_sha256 BLOB NOT NULL CHECK (length(record_sha256)=32),
+    object_id TEXT CHECK ((kind=1) = (object_id IS NOT NULL)),
     body BLOB NOT NULL,
     receipt TEXT NOT NULL,
     PRIMARY KEY(epoch, scope, ordinal),
-    UNIQUE(epoch, scope, principal, command_id),
-    UNIQUE(epoch, scope, revision_sha256)
-) STRICT;";
+    UNIQUE(epoch, scope, principal, command_id)
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS issuer_record_revisions_and_relations
+ON issuer_record(epoch,scope,kind,record_sha256) WHERE kind IN (1,2);";
 
 #[derive(PartialEq, Eq)]
 struct Activation {
@@ -240,7 +244,7 @@ impl Ledger {
         tx.commit().map_err(err)
     }
 
-    pub(crate) fn issue_corpus_revision(
+    pub(crate) fn issue_corpus_record(
         &mut self,
         peer: &Binding,
         request: &Request,
@@ -268,7 +272,7 @@ impl Ledger {
         let decision = issuer::decide(peer, &grant, request, scope.frontier, |key| {
             let found: Option<(Vec<u8>, u64, String)> = tx
                 .query_row(
-                    "SELECT request_sha256,ordinal,receipt FROM issuer_revision
+                    "SELECT request_sha256,ordinal,receipt FROM issuer_record
                  WHERE epoch=?1 AND scope=?2 AND principal=?3 AND command_id=?4",
                     params![key.restore_epoch, key.scope, key.principal, key.command_id],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -293,15 +297,16 @@ impl Ledger {
                 let saved = previous.ok_or("issuer receipt unavailable")?;
                 let receipt: Receipt =
                     serde_json::from_str(&saved).map_err(|_| "issuer receipt unavailable")?;
-                let revision_sha256: [u8; 32] = Sha256::digest(&request.revision_bytes).into();
+                let record_sha256: [u8; 32] = Sha256::digest(&request.canonical_record).into();
                 if receipt.ordinal != prior.ordinal
                     || receipt.receiver != peer.receiver
                     || receipt.scope != peer.scope
                     || receipt.restore_epoch != active.epoch
                     || receipt.principal != peer.principal
+                    || receipt.kind != request.kind
                     || receipt.command_id != request.command_id
                     || receipt.source != request.source
-                    || receipt.revision_sha256 != revision_sha256
+                    || receipt.record_sha256 != record_sha256
                     || receipt.policy_sha256.as_slice() != active.policy.as_slice()
                 {
                     return Err("issuer receipt mismatch".into());
@@ -314,23 +319,22 @@ impl Ledger {
             } => (request_digest, ordinal),
         };
         if ordinal > u64::from(scope.row_limit)
-            || request.revision_bytes.len() as u64
+            || request.canonical_record.len() as u64
                 > scope.byte_limit.saturating_sub(scope.used_bytes)
         {
             return Err("issuer scope capacity exhausted".into());
         }
-        let revision = fabric_corpus::portable::decode_revision(&request.revision_bytes)
-            .map_err(|_| "invalid issuer revision")?;
-        verify_source(&tx, &scope, request, &revision)?;
-        validate_parents(&tx, active.epoch, &peer.scope, &revision)?;
+        let source_digest = verify_source(&tx, &scope, request)?;
+        let object_id = validate_record(&tx, peer, request, source_digest)?;
         let receipt = Receipt {
+            kind: request.kind,
             receiver: peer.receiver.clone(),
             scope: peer.scope.clone(),
             restore_epoch: active.epoch,
             principal: peer.principal.clone(),
             command_id: request.command_id.clone(),
             ordinal,
-            revision_sha256: Sha256::digest(&request.revision_bytes).into(),
+            record_sha256: Sha256::digest(&request.canonical_record).into(),
             policy_sha256: active
                 .policy
                 .try_into()
@@ -338,7 +342,7 @@ impl Ledger {
             source: request.source.clone(),
         };
         let payload = serde_json::to_string(&receipt).map_err(err)?;
-        let used = (request.revision_bytes.len() + payload.len()) as u64;
+        let used = (request.canonical_record.len() + payload.len()) as u64;
         let total: u64 = tx
             .query_row(
                 "SELECT coalesce(sum(used_bytes),0) FROM issuer_scope WHERE epoch=?1",
@@ -352,17 +356,18 @@ impl Ledger {
             return Err("issuer storage capacity exhausted".into());
         }
         tx.execute(
-            "INSERT INTO issuer_revision VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            "INSERT INTO issuer_record VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
             params![
                 active.epoch,
                 peer.scope,
                 ordinal,
+                request.kind.tag(),
                 peer.principal,
                 request.command_id,
                 command_sha256.as_slice(),
-                receipt.revision_sha256.as_slice(),
-                revision.object_id,
-                request.revision_bytes,
+                receipt.record_sha256.as_slice(),
+                object_id,
+                request.canonical_record,
                 payload
             ],
         )
@@ -379,16 +384,17 @@ impl Ledger {
         Ok(receipt)
     }
 
-    pub(crate) fn read_issued_revision(
+    pub(crate) fn read_issued_record(
         &mut self,
         peer: &Binding,
-        request: &issuer::ReadRevision,
-    ) -> Result<issuer::RevisionReadback, String> {
+        request: &issuer::ReadRecord,
+    ) -> Result<issuer::RecordReadback, String> {
         if self.engine.is_some()
             || self.authority != peer.receiver
             || request.receiver != peer.receiver
             || request.scope != peer.scope
             || request.restore_epoch != peer.restore_epoch
+            || !(1..=i64::MAX as u64).contains(&request.ordinal)
         {
             return Err("issuer request denied".into());
         }
@@ -403,39 +409,54 @@ impl Ledger {
         if grant.binding != *peer || !grant.disclose_receipts {
             return Err("issuer request denied".into());
         }
-        let result: Option<(Vec<u8>, String)> = tx
-            .query_row(
-                "SELECT body,receipt FROM issuer_revision
-             WHERE epoch=?1 AND scope=?2 AND revision_sha256=?3
-             AND length(body) BETWEEN 1 AND ?4 AND length(receipt) BETWEEN 1 AND 4096",
-                params![
-                    active.epoch,
-                    peer.scope,
-                    request.revision_sha256.as_slice(),
-                    issuer::MAX_REVISION_BYTES
-                ],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(err)?;
-        let (canonical_revision, saved) = result.ok_or("issuer revision unavailable")?;
+        let result = tx.query_row(
+            "SELECT r.body,r.receipt,r.ordinal,r.principal,r.command_id,s.frontier FROM issuer_record AS r
+             JOIN issuer_scope AS s ON s.epoch=r.epoch AND s.name=r.scope
+             WHERE r.epoch=?1 AND r.scope=?2 AND r.kind=?3 AND r.record_sha256=?4 AND r.ordinal=?5
+             AND length(r.body) BETWEEN 1 AND ?6 AND length(r.receipt) BETWEEN 1 AND 4096
+             AND length(r.principal) BETWEEN 1 AND 128 AND length(r.command_id) BETWEEN 1 AND 128",
+            params![active.epoch, peer.scope, request.kind.tag(), request.record_sha256.as_slice(), request.ordinal, issuer::MAX_RECORD_BYTES],
+            |r| Ok(StoredRecord { body: r.get(0)?, receipt: r.get(1)?, ordinal: r.get(2)?, principal: r.get(3)?,
+                command_id: r.get(4)?, frontier: r.get(5)? }),
+        ).optional().map_err(err)?;
+        let StoredRecord {
+            body: canonical_record,
+            receipt: saved,
+            ordinal,
+            principal,
+            command_id,
+            frontier,
+        } = result.ok_or("issuer record unavailable")?;
         let receipt: Receipt =
             serde_json::from_str(&saved).map_err(|_| "issuer receipt unavailable")?;
-        let digest: [u8; 32] = Sha256::digest(&canonical_revision).into();
-        if digest != request.revision_sha256
-            || receipt.revision_sha256 != request.revision_sha256
+        let digest: [u8; 32] = Sha256::digest(&canonical_record).into();
+        if digest != request.record_sha256
+            || receipt.record_sha256 != request.record_sha256
+            || receipt.kind != request.kind
             || receipt.receiver != peer.receiver
             || receipt.scope != peer.scope
             || receipt.restore_epoch != active.epoch
-            || receipt.ordinal == 0
+            || receipt.ordinal != ordinal
+            || !(1..=frontier).contains(&ordinal)
+            || receipt.principal != principal
+            || receipt.command_id != command_id
             || receipt.policy_sha256.as_slice() != active.policy.as_slice()
         {
-            return Err("issuer revision unavailable".into());
+            return Err("issuer record unavailable".into());
         }
-        Ok(issuer::RevisionReadback {
+        Ok(issuer::RecordReadback {
             receipt,
-            canonical_revision,
+            canonical_record,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_issuer_receipt(&mut self, row_ordinal: u64, receipt: &Receipt) {
+        let payload = serde_json::to_string(receipt).unwrap();
+        assert_eq!(self.conn.execute(
+            "UPDATE issuer_record SET receipt=?1 WHERE epoch=?2 AND scope=?3 AND ordinal=?4",
+            params![payload, receipt.restore_epoch, receipt.scope, row_ordinal],
+        ).unwrap(), 1);
     }
 }
 
@@ -524,13 +545,22 @@ fn current_grant(tx: &Transaction<'_>, peer: &Binding) -> Result<Option<Grant>, 
                     credential_generation: r.get(1)?,
                 },
                 active: r.get(2)?,
-                corpus_revision: r.get(3)?,
+                submit_corpus: r.get(3)?,
                 disclose_receipts: r.get(4)?,
             })
         },
     )
     .optional()
     .map_err(err)
+}
+
+struct StoredRecord {
+    body: Vec<u8>,
+    receipt: String,
+    ordinal: u64,
+    principal: String,
+    command_id: String,
+    frontier: u64,
 }
 
 struct Scope {
@@ -545,8 +575,7 @@ fn verify_source(
     tx: &Transaction<'_>,
     scope: &Scope,
     request: &Request,
-    revision: &RevisionBody,
-) -> Result<(), String> {
+) -> Result<[u8; 32], String> {
     if request.source.origin != scope.origin {
         return Err("issuer source unavailable".into());
     }
@@ -568,23 +597,73 @@ fn verify_source(
     if digest != request.source.sha256 || super::digest(&original) != stored_hash {
         return Err("issuer source unavailable".into());
     }
-    let identity = format!("{}:{}", scope.origin, request.source.source_id);
-    let mut retained = false;
-    for claim in &revision.sources {
-        if let SourceClaim::Captured {
-            capture_id,
-            artifact_sha256,
-            ..
-        } = claim
-        {
-            if *artifact_sha256 != digest || capture_id != &identity {
-                return Err("issuer captured source mismatch".into());
+    Ok(digest)
+}
+
+fn validate_record(
+    tx: &Transaction<'_>,
+    peer: &Binding,
+    request: &Request,
+    source_digest: [u8; 32],
+) -> Result<Option<String>, String> {
+    use fabric_corpus::portable::{decode_attestation, decode_relation, decode_revision};
+    let bytes = &request.canonical_record;
+    match request.kind {
+        CorpusKind::Revision => {
+            let revision = decode_revision(bytes).map_err(|_| "invalid issuer revision")?;
+            let identity = format!("{}:{}", request.source.origin, request.source.source_id);
+            let mut retained = false;
+            for claim in &revision.sources {
+                if let SourceClaim::Captured {
+                    capture_id,
+                    artifact_sha256,
+                    ..
+                } = claim
+                {
+                    if *artifact_sha256 != source_digest || capture_id != &identity {
+                        return Err("issuer captured source mismatch".into());
+                    }
+                    retained = true;
+                }
             }
-            retained = true;
+            if !retained {
+                return Err("issuer revision requires a retained original".into());
+            }
+            validate_parents(tx, peer.restore_epoch, &peer.scope, &revision)?;
+            Ok(Some(revision.object_id))
+        }
+        CorpusKind::Relation => {
+            let relation = decode_relation(bytes).map_err(|_| "invalid issuer relation")?;
+            verify_attribution(peer, &relation.attributed_to)?;
+            require_revision(tx, peer, &relation.subject)?;
+            require_revision(tx, peer, &relation.object)?;
+            Ok(None)
+        }
+        CorpusKind::Attestation => {
+            let attestation =
+                decode_attestation(bytes).map_err(|_| "invalid issuer attestation")?;
+            verify_attribution(peer, &attestation.attributed_to)?;
+            require_revision(tx, peer, &attestation.revision)?;
+            Ok(None)
         }
     }
-    if !retained {
-        return Err("issuer revision requires a retained original".into());
+}
+
+fn verify_attribution(peer: &Binding, attributed_to: &str) -> Result<(), String> {
+    if attributed_to != peer.principal {
+        return Err("issuer attribution denied".into());
+    }
+    Ok(())
+}
+
+fn require_revision(tx: &Transaction<'_>, peer: &Binding, digest: &[u8; 32]) -> Result<(), String> {
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM issuer_record WHERE epoch=?1 AND scope=?2 AND kind=?3 AND record_sha256=?4)",
+        params![peer.restore_epoch, peer.scope, CorpusKind::Revision.tag(), digest.as_slice()],
+        |r| r.get(0),
+    ).map_err(err)?;
+    if !exists {
+        return Err("issuer reference denied".into());
     }
     Ok(())
 }
@@ -598,11 +677,14 @@ fn validate_parents(
     if revision.parents.len() > MAX_PARENTS {
         return Err("issuer parent limit".into());
     }
-    let mut statement = tx.prepare_cached("SELECT object_id FROM issuer_revision WHERE epoch=?1 AND scope=?2 AND revision_sha256=?3").map_err(err)?;
+    let mut statement = tx.prepare_cached("SELECT object_id FROM issuer_record WHERE epoch=?1 AND scope=?2 AND kind=?3 AND record_sha256=?4").map_err(err)?;
     let mut objects = BTreeMap::new();
     for parent in &revision.parents {
         let object: Option<String> = statement
-            .query_row(params![epoch, scope, parent.as_slice()], |r| r.get(0))
+            .query_row(
+                params![epoch, scope, CorpusKind::Revision.tag(), parent.as_slice()],
+                |r| r.get(0),
+            )
             .optional()
             .map_err(err)?;
         if let Some(object) = object {

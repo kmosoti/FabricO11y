@@ -1,10 +1,10 @@
-//! Pure corpus-revision commit decision. All authentication,
+//! Pure corpus record commit decision. All authentication,
 //! durable grant reads, receipt lookup, and atomic commit belong to the adapter.
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const MAX_ID: usize = 128;
-pub const MAX_REVISION_BYTES: usize = 65_536;
+pub const MAX_RECORD_BYTES: usize = 65_536;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Binding {
@@ -18,9 +18,26 @@ pub struct Binding {
 pub struct Grant {
     pub binding: Binding,
     pub active: bool,
-    pub corpus_revision: bool,
+    pub submit_corpus: bool,
     pub disclose_receipts: bool,
 }
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CorpusKind {
+    Revision,
+    Relation,
+    Attestation,
+}
+impl CorpusKind {
+    pub fn tag(self) -> u8 {
+        match self {
+            Self::Revision => 1,
+            Self::Relation => 2,
+            Self::Attestation => 3,
+        }
+    }
+}
+
 /// Identity and digest of the full, original, retained canonical source row.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -32,27 +49,30 @@ pub struct RetainedSource {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
+    pub kind: CorpusKind,
     pub receiver: String,
     pub scope: String,
     pub restore_epoch: u64,
     pub command_id: String,
     pub expected_frontier: u64,
-    pub revision_bytes: Vec<u8>,
+    pub canonical_record: Vec<u8>,
     pub source: RetainedSource,
 }
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct ReadRevision {
+pub struct ReadRecord {
+    pub kind: CorpusKind,
+    pub ordinal: u64,
     pub receiver: String,
     pub scope: String,
     pub restore_epoch: u64,
-    pub revision_sha256: [u8; 32],
+    pub record_sha256: [u8; 32],
 }
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct RevisionReadback {
+pub struct RecordReadback {
     pub receipt: Receipt,
-    pub canonical_revision: Vec<u8>,
+    pub canonical_record: Vec<u8>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Prior {
@@ -72,13 +92,14 @@ pub struct ReceiptKey<'a> {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Receipt {
+    pub kind: CorpusKind,
     pub receiver: String,
     pub scope: String,
     pub restore_epoch: u64,
     pub principal: String,
     pub command_id: String,
     pub ordinal: u64,
-    pub revision_sha256: [u8; 32],
+    pub record_sha256: [u8; 32],
     pub policy_sha256: [u8; 32],
     pub source: RetainedSource,
 }
@@ -120,12 +141,13 @@ fn digest(request: &Request, principal: &str) -> [u8; 32] {
         hash.update((value.len() as u64).to_be_bytes());
         hash.update(value.as_bytes());
     }
+    hash.update([request.kind.tag()]);
     hash.update(request.restore_epoch.to_be_bytes());
     hash.update(request.expected_frontier.to_be_bytes());
     hash.update(request.source.source_id.to_be_bytes());
     hash.update(request.source.sha256);
-    hash.update((request.revision_bytes.len() as u64).to_be_bytes());
-    hash.update(&request.revision_bytes);
+    hash.update((request.canonical_record.len() as u64).to_be_bytes());
+    hash.update(&request.canonical_record);
     hash.finalize().into()
 }
 
@@ -141,7 +163,7 @@ pub fn decide(
     lookup: impl FnOnce(ReceiptKey<'_>) -> Result<Option<Prior>, Error>,
 ) -> Result<Decision, Error> {
     if !grant.active
-        || !grant.corpus_revision
+        || !grant.submit_corpus
         || !grant.disclose_receipts
         || peer != &grant.binding
         || request.receiver != peer.receiver
@@ -156,8 +178,8 @@ pub fn decide(
         || !valid(&request.command_id)
         || !valid(&request.source.origin)
         || !(1..=i64::MAX as u64).contains(&request.source.source_id)
-        || request.revision_bytes.is_empty()
-        || request.revision_bytes.len() > MAX_REVISION_BYTES
+        || request.canonical_record.is_empty()
+        || request.canonical_record.len() > MAX_RECORD_BYTES
     {
         return Err(Error::Invalid);
     }
@@ -207,7 +229,8 @@ mod tests {
             restore_epoch: 3,
             command_id: "cmd".into(),
             expected_frontier: 4,
-            revision_bytes: vec![1, 2],
+            kind: CorpusKind::Revision,
+            canonical_record: vec![1, 2],
             source: RetainedSource {
                 origin: "origin".into(),
                 source_id: 9,
@@ -219,7 +242,7 @@ mod tests {
         Grant {
             binding: b.clone(),
             active: true,
-            corpus_revision: true,
+            submit_corpus: true,
             disclose_receipts: true,
         }
     }
@@ -232,7 +255,7 @@ mod tests {
         g.active = false;
         cases.push(g);
         let mut g = grant(&b);
-        g.corpus_revision = false;
+        g.submit_corpus = false;
         cases.push(g);
         let mut g = grant(&b);
         g.disclose_receipts = false;
@@ -306,7 +329,7 @@ mod tests {
             Ok(Decision::Replay(prior.clone()))
         );
         let mut changed = r.clone();
-        changed.revision_bytes.push(3);
+        changed.canonical_record.push(3);
         assert_eq!(
             decide(&regranted, &grant(&regranted), &changed, 9, |_| Ok(Some(
                 prior.clone()
@@ -316,6 +339,12 @@ mod tests {
         assert_eq!(
             decide(&b, &grant(&b), &r, 9, |_| Ok(None)),
             Err(Error::StaleFrontier)
+        );
+        let mut other_kind = r.clone();
+        other_kind.kind = CorpusKind::Attestation;
+        assert_eq!(
+            decide(&b, &grant(&b), &other_kind, 9, |_| Ok(Some(prior.clone()))),
+            Err(Error::Conflict)
         );
         let mut other_source = r.clone();
         other_source.source.sha256[0] ^= 1;

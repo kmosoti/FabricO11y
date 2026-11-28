@@ -291,3 +291,63 @@ fn canonical_revision_decode_and_parent_lookup_are_strict() {
         Ok(())
     );
 }
+
+#[test]
+fn standalone_relation_and_attestation_codecs_are_exact() {
+    use fabric_corpus::portable::{PortableError, decode_attestation, decode_relation};
+    let relation = Relation {
+        subject: [1; 32],
+        predicate: Predicate::Supports,
+        object: [2; 32],
+        attributed_to: "a".into(),
+        extensions: BTreeMap::new(),
+    };
+    let mut expected = b"fabric-corpus/relation\0\x01".to_vec();
+    expected.extend_from_slice(&[1; 32]);
+    expected.push(0);
+    expected.extend_from_slice(&[2; 32]);
+    expected.extend_from_slice(&1u64.to_be_bytes());
+    expected.extend_from_slice(b"a");
+    expected.extend_from_slice(&0u64.to_be_bytes());
+    assert_eq!(relation.canonical_bytes().unwrap(), expected);
+    assert_eq!(decode_relation(&expected), Ok(relation));
+    let mut trailing = expected.clone();
+    trailing.push(0);
+    assert_eq!(decode_relation(&trailing), Err(PortableError::Invalid));
+    let mut bad = expected;
+    bad[b"fabric-corpus/relation\0\x01".len() + 32] = 255;
+    assert_eq!(decode_relation(&bad), Err(PortableError::Invalid));
+    let att = Attestation {
+        revision: [3; 32],
+        attributed_to: "a".into(),
+        statement: "yes".into(),
+    };
+    let mut expected = b"fabric-corpus/attestation\0\x01".to_vec();
+    expected.extend_from_slice(&[3; 32]);
+    expected.extend_from_slice(&1u64.to_be_bytes());
+    expected.extend_from_slice(b"a");
+    expected.extend_from_slice(&3u64.to_be_bytes());
+    expected.extend_from_slice(b"yes");
+    assert_eq!(att.canonical_bytes().unwrap(), expected);
+    assert_eq!(decode_attestation(&expected), Ok(att.clone()));
+    let mut trailing = expected.clone();
+    trailing.push(0);
+    assert_eq!(decode_attestation(&trailing), Err(PortableError::Invalid));
+    assert_eq!(
+        decode_attestation(&expected[..expected.len() - 1]),
+        Err(PortableError::Invalid)
+    );
+    assert_eq!(
+        decode_attestation(&vec![0; fabric_corpus::MAX_CANONICAL_BYTES + 1]),
+        Err(PortableError::Limit)
+    );
+    let mut corpus = Corpus::default();
+    let id = corpus.admit(body("x")).unwrap();
+    let item = Attestation {
+        revision: id,
+        ..att
+    };
+    corpus.add_attestation(item.clone()).unwrap();
+    corpus.add_attestation(item).unwrap();
+    assert_eq!(corpus.attestations().len(), 2);
+}

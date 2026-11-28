@@ -145,6 +145,25 @@ pub struct Attestation {
     pub statement: String,
 }
 
+impl Attestation {
+    // Preserve the existing reducer's validation and size boundary.
+    fn validate(&self) -> Result<(), Error> {
+        let mut e = Encoder::new(b"fabric-corpus/attestation\0\x01");
+        e.required(&self.attributed_to, "attributed_to")?;
+        e.required(&self.statement, "statement")?;
+        Ok(())
+    }
+    /// Standalone profile binds the referenced revision; it does not confer authority.
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, Error> {
+        self.validate()?;
+        let mut e = Encoder::new(b"fabric-corpus/attestation\0\x01");
+        e.push(&self.revision)?;
+        e.required(&self.attributed_to, "attributed_to")?;
+        e.required(&self.statement, "statement")?;
+        Ok(e.bytes)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     EmptyField(&'static str),
@@ -362,9 +381,7 @@ impl Corpus {
         if !self.revisions.contains_key(&attestation.revision) {
             return Err(Error::MissingRevision(attestation.revision));
         }
-        let mut e = Encoder::new(b"fabric-corpus/attestation\0\x01");
-        e.required(&attestation.attributed_to, "attributed_to")?;
-        e.required(&attestation.statement, "statement")?;
+        attestation.validate()?;
         self.attestations.push(attestation);
         Ok(())
     }

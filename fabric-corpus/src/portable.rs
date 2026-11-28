@@ -6,14 +6,15 @@ use crate::as_of::{
     MAX_VIEW_RELATIONS, MAX_VIEW_REVISIONS, SupportGroup, ViewError,
 };
 use crate::{
-    Corpus, Kind, MAX_CANONICAL_BYTES, MAX_DEPTH, MAX_ITEMS, Predicate, Relation, RevisionBody,
-    RevisionDigest, SourceClaim, Value,
+    Attestation, Corpus, Kind, MAX_CANONICAL_BYTES, MAX_DEPTH, MAX_ITEMS, Predicate, Relation,
+    RevisionBody, RevisionDigest, SourceClaim, Value,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAGIC: &[u8] = b"fabric-corpus/view\0\x01";
 const REVISION_MAGIC: &[u8] = b"fabric-corpus/revision\0\x01";
+const ATTESTATION_MAGIC: &[u8] = b"fabric-corpus/attestation\0\x01";
 const RELATION_MAGIC: &[u8] = b"fabric-corpus/relation\0\x01";
 pub const MAX_PORTABLE_BYTES: usize = 5 * 1024 * 1024;
 
@@ -383,7 +384,11 @@ pub fn decode_revision(bytes: &[u8]) -> Result<RevisionBody, PortableError> {
     }
     Ok(body)
 }
-fn decode_relation(bytes: &[u8]) -> Result<Relation, PortableError> {
+/// Decode exactly one canonical relation; source and authority are caller concerns.
+pub fn decode_relation(bytes: &[u8]) -> Result<Relation, PortableError> {
+    if bytes.len() > MAX_CANONICAL_BYTES {
+        return Err(PortableError::Limit);
+    }
     let mut r = Reader::new(bytes);
     r.expect(RELATION_MAGIC)?;
     let subject = r.digest()?;
@@ -418,6 +423,28 @@ fn decode_relation(bytes: &[u8]) -> Result<Relation, PortableError> {
         return Err(PortableError::Invalid);
     }
     Ok(relation)
+}
+/// Decode a standalone attestation with its exact referenced revision.
+pub fn decode_attestation(bytes: &[u8]) -> Result<Attestation, PortableError> {
+    if bytes.len() > MAX_CANONICAL_BYTES {
+        return Err(PortableError::Limit);
+    }
+    let mut r = Reader::new(bytes);
+    r.expect(ATTESTATION_MAGIC)?;
+    let value = Attestation {
+        revision: r.digest()?,
+        attributed_to: r.string(MAX_CANONICAL_BYTES)?,
+        statement: r.string(MAX_CANONICAL_BYTES)?,
+    };
+    if !r.done()
+        || value
+            .canonical_bytes()
+            .map_err(|_| PortableError::Invalid)?
+            != bytes
+    {
+        return Err(PortableError::Invalid);
+    }
+    Ok(value)
 }
 fn decode_map(r: &mut Reader<'_>, depth: usize) -> Result<BTreeMap<String, Value>, PortableError> {
     let count = r.item_count()?;
