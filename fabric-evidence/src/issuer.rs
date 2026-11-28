@@ -21,6 +21,8 @@ pub struct Grant {
     pub submit_corpus: bool,
     pub freeze_snapshot: bool,
     pub write_review: bool,
+    pub seal_review: bool,
+    pub accept_review: bool,
     pub disclose_receipts: bool,
 }
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -31,6 +33,8 @@ pub enum RecordKind {
     Attestation,
     FrozenSnapshot,
     ReviewContribution,
+    ReviewSeal,
+    ProposalAcceptance,
 }
 impl RecordKind {
     pub fn tag(self) -> u8 {
@@ -40,6 +44,8 @@ impl RecordKind {
             Self::Attestation => 3,
             Self::FrozenSnapshot => 5,
             Self::ReviewContribution => 6,
+            Self::ReviewSeal => 7,
+            Self::ProposalAcceptance => 8,
         }
     }
 }
@@ -260,6 +266,8 @@ pub fn decide(
         || !match request.kind {
             RecordKind::FrozenSnapshot => grant.freeze_snapshot,
             RecordKind::ReviewContribution => grant.write_review,
+            RecordKind::ReviewSeal => grant.seal_review,
+            RecordKind::ProposalAcceptance => grant.accept_review,
             RecordKind::Revision | RecordKind::Relation | RecordKind::Attestation => {
                 grant.submit_corpus
             }
@@ -345,6 +353,8 @@ mod tests {
             submit_corpus: true,
             freeze_snapshot: false,
             write_review: false,
+            seal_review: false,
+            accept_review: false,
             disclose_receipts: true,
         }
     }
@@ -377,6 +387,31 @@ mod tests {
         );
         assert_eq!(RecordKind::FrozenSnapshot.tag(), 5);
         assert_eq!(FrozenSnapshotBinding::decode(b"{}"), Err(Error::Invalid));
+    }
+
+    #[test]
+    fn review_seal_and_acceptance_permissions_are_independent() {
+        let peer = binding();
+        for (kind, allowed_kind) in [
+            (RecordKind::ReviewSeal, RecordKind::ProposalAcceptance),
+            (RecordKind::ProposalAcceptance, RecordKind::ReviewSeal),
+        ] {
+            let mut req = request();
+            req.kind = kind;
+            let mut g = grant(&peer);
+            g.seal_review = kind == RecordKind::ReviewSeal;
+            g.accept_review = kind == RecordKind::ProposalAcceptance;
+            assert_eq!(
+                decide(&peer, &g, &req, 4, |_| Ok(None)),
+                Ok(Decision::Commit { .. })
+            );
+
+            req.kind = allowed_kind;
+            assert_eq!(
+                decide(&peer, &g, &req, 4, |_| panic!("denied lookup")),
+                Err(Error::Denied)
+            );
+        }
     }
     #[test]
     fn denial_precedes_lookup_for_all_binding_and_permission_failures() {
