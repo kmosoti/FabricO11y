@@ -3335,6 +3335,62 @@ fn protected_capture_fixture(nested: bool) {
         changed_reply["capture"]["omissions"],
         confirmed["capture"]["omissions"]
     );
-    assert!(!changed_reply.to_string().contains("OTHER-FORBIDDEN"));
+    let changed_receipt: Receipt =
+        serde_json::from_value(changed_reply["receipt"].clone()).unwrap();
+    assert_eq!(changed_receipt.id, receipt.id + 1);
+    let changed_raw_digest = independent_sha256(changed_raw.as_bytes());
+    let clean_changed = |bytes: &[u8]| {
+        clean(bytes);
+        for sentinel in ["OTHER-FORBIDDEN", changed_raw_digest.as_str()] {
+            assert!(
+                !bytes
+                    .windows(sentinel.len())
+                    .any(|window| window == sentinel.as_bytes())
+            );
+        }
+    };
+    clean_changed(changed_reply.to_string().as_bytes());
+    until(
+        "changed protected canonical handoff",
+        Duration::from_secs(20),
+        || (source.health().canonical_through >= changed_receipt.id).then_some(()),
+    );
+    let mut local_rows = Vec::new();
+    read_lane(&source, changed_receipt.id, &mut local_rows).unwrap();
+    let (local_id, local_bytes) = local_rows.last().unwrap();
+    assert_eq!(*local_id, changed_receipt.id);
+    clean_changed(local_bytes);
+    let response = canonical::exchange(
+        &endpoint,
+        READER,
+        &Request::Lookup {
+            origin: source.origin.clone(),
+            identity: changed_receipt.identity,
+        },
+        Instant::now() + Duration::from_secs(5),
+    )
+    .unwrap();
+    let Response::Found {
+        row: Some(changed_row),
+    } = response
+    else {
+        panic!("changed canonical row missing");
+    };
+    clean_changed(changed_row.raw.as_bytes());
+    assert_eq!(changed_row.raw.as_bytes(), local_bytes);
+    let changed_observation = observation::decode_versioned(changed_row.raw.as_bytes()).unwrap();
+    let Data::JsonLog { fields } = changed_observation.data() else {
+        panic!("expected changed protected application record");
+    };
+    let changed_protected = &fields["fabrico11y.application_result.protected.v2"];
+    assert_eq!(
+        changed_protected["result"]["report_id"],
+        changed["report_id"]
+    );
+    assert_eq!(
+        changed_protected["result"]["original_artifact_digest"]["hex"],
+        expected_capture
+    );
+    assert_eq!(changed_protected["capture"], changed_reply["capture"]);
     adapter.kill_wait();
 }
