@@ -19,9 +19,13 @@ const MAX_PERSISTED_PRINCIPALS: u64 = 128;
 const MAX_PERSISTED_SCOPES: u64 = 16;
 const MAX_JOURNAL_SECTOR: u64 = 65536;
 
+const ROSTER_KIND: u8 = 4;
+const ROSTER_PRINCIPAL: &str = "@owner-provision";
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS issuer_activation (
     singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+    schema_version INTEGER NOT NULL CHECK (schema_version=2),
     epoch INTEGER NOT NULL CHECK (epoch>0),
     policy BLOB NOT NULL CHECK (length(policy)=32),
     reserve_bytes INTEGER NOT NULL CHECK (reserve_bytes>0),
@@ -35,13 +39,8 @@ CREATE TABLE IF NOT EXISTS issuer_scope (
     byte_limit INTEGER NOT NULL CHECK (byte_limit>0),
     frontier INTEGER NOT NULL DEFAULT 0 CHECK (frontier>=0),
     used_bytes INTEGER NOT NULL DEFAULT 0 CHECK (used_bytes>=0),
+    roster_count INTEGER NOT NULL DEFAULT 0 CHECK (roster_count BETWEEN 0 AND 32),
     PRIMARY KEY(epoch, name)
-) STRICT;
-CREATE TABLE IF NOT EXISTS issuer_roster (
-    epoch INTEGER NOT NULL, scope TEXT NOT NULL, cluster TEXT NOT NULL,
-    version INTEGER NOT NULL CHECK(version>0), origin TEXT NOT NULL,
-    producer TEXT NOT NULL, cases TEXT NOT NULL,
-    PRIMARY KEY(epoch,scope,cluster,version)
 ) STRICT;
 CREATE TABLE IF NOT EXISTS issuer_principal (
     epoch INTEGER NOT NULL,
@@ -58,19 +57,22 @@ CREATE TABLE IF NOT EXISTS issuer_record (
     epoch INTEGER NOT NULL,
     scope TEXT NOT NULL,
     ordinal INTEGER NOT NULL CHECK (ordinal>0),
-    kind INTEGER NOT NULL CHECK (kind IN (1,2,3)),
+    kind INTEGER NOT NULL CHECK (kind IN (1,2,3,4)),
     principal TEXT NOT NULL,
     command_id TEXT NOT NULL,
     request_sha256 BLOB NOT NULL CHECK (length(request_sha256)=32),
     record_sha256 BLOB NOT NULL CHECK (length(record_sha256)=32),
-    object_id TEXT CHECK ((kind=1) = (object_id IS NOT NULL)),
+    object_id TEXT CHECK ((kind IN (1,4)) = (object_id IS NOT NULL)),
     body BLOB NOT NULL,
     receipt TEXT NOT NULL,
     PRIMARY KEY(epoch, scope, ordinal),
-    UNIQUE(epoch, scope, principal, command_id)
+    UNIQUE(epoch, scope, principal, command_id),
+    CHECK ((kind=4) = (principal='@owner-provision'))
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS issuer_record_revisions_and_relations
-ON issuer_record(epoch,scope,kind,record_sha256) WHERE kind IN (1,2);";
+ON issuer_record(epoch,scope,kind,record_sha256) WHERE kind IN (1,2);
+CREATE UNIQUE INDEX IF NOT EXISTS issuer_record_roster_versions
+ON issuer_record(epoch,scope,object_id) WHERE kind=4;";
 
 #[derive(PartialEq, Eq)]
 struct Activation {
@@ -78,6 +80,31 @@ struct Activation {
     policy: Vec<u8>,
     reserve: u64,
     aggregate: u64,
+}
+fn prepare_issuer_schema(tx: &Transaction<'_>) -> Result<(), String> {
+    let existing: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN
+         ('issuer_activation','issuer_scope','issuer_principal','issuer_record','issuer_roster'))",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(err)?;
+    if existing {
+        let version: Option<u32> = tx
+            .query_row(
+                "SELECT schema_version FROM issuer_activation WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| "issuer schema requires reviewed migration")?;
+        if version != Some(2) {
+            return Err("issuer schema requires reviewed migration".into());
+        }
+        return Ok(());
+    }
+    tx.execute_batch(SCHEMA).map_err(err)
 }
 fn activation(tx: &Transaction<'_>) -> Result<Option<Activation>, String> {
     tx.query_row(
@@ -146,44 +173,91 @@ fn roster_id(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
-/// The caller owns the transaction and must supply the authorized epoch/scope.
-pub(crate) fn read_issuer_roster(
+/// The receipt and exact typed membership share one canonical scope ordinal.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RosterReceipt {
+    pub receiver: String,
+    pub restore_epoch: u64,
+    pub scope: String,
+    pub cluster_id: String,
+    pub version: u64,
+    pub ordinal: u64,
+    pub policy_sha256: [u8; 32],
+    pub roster_sha256: [u8; 32],
+}
+
+fn roster_command(key: &str) -> String {
+    format!("owner:roster:{}", super::digest(key.as_bytes()))
+}
+
+fn roster_command_digest(body: &[u8]) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(b"fabric-owner-roster-provision-v2\0");
+    digest.update(body);
+    digest.finalize().into()
+}
+
+/// The caller owns the transaction and has already checked scope permission.
+fn read_issuer_roster(
     tx: &Transaction<'_>,
-    epoch: u64,
+    authority: &str,
+    active: &Activation,
     scope: &str,
     cluster: &str,
     version: u64,
-) -> Result<Option<IssuerRoster>, String> {
+) -> Result<Option<(IssuerRoster, RosterReceipt)>, String> {
     if !roster_id(scope) || !roster_id(cluster) || version == 0 || version > i64::MAX as u64 {
         return Err("invalid roster key".into());
     }
-    let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM issuer_roster WHERE epoch=?1 AND scope=?2 AND cluster=?3 AND version=?4)", params![epoch,scope,cluster,version], |r| r.get(0)).map_err(err)?;
+    let key = format!("{cluster}:{version}");
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM issuer_record WHERE epoch=?1 AND scope=?2 AND kind=4 AND object_id=?3)",
+        params![active.epoch,scope,key], |row| row.get(0),
+    ).map_err(err)?;
     if !exists {
         return Ok(None);
     }
-    // Test type and byte length in SQLite before materializing untrusted text.
-    let row: Option<(String,String,String)> = tx.query_row("SELECT r.origin,r.producer,r.cases FROM issuer_roster r JOIN issuer_scope s ON s.epoch=r.epoch AND s.name=r.scope AND s.origin=r.origin WHERE r.epoch=?1 AND r.scope=?2 AND r.cluster=?3 AND r.version=?4 AND typeof(r.origin)='text' AND length(CAST(r.origin AS BLOB)) BETWEEN 1 AND 128 AND typeof(r.producer)='text' AND length(CAST(r.producer AS BLOB)) BETWEEN 1 AND 128 AND typeof(r.cases)='text' AND length(CAST(r.cases AS BLOB)) BETWEEN 2 AND 4096", params![epoch,scope,cluster,version], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(err)?;
-    let row = row.ok_or("corrupt issuer roster")?;
-    let row = Some(row);
-    row.map(|(origin, producer, cases)| {
-        let decoded: Vec<String> =
-            serde_json::from_str(&cases).map_err(|_| "corrupt issuer roster")?;
-        if serde_json::to_string(&decoded).map_err(err)? != cases {
-            return Err("corrupt issuer roster".into());
-        }
-        let cases = decoded;
-        let value = IssuerRoster {
-            scope: scope.into(),
-            origin,
-            producer,
-            cluster_id: cluster.into(),
-            version,
-            cases,
-        };
-        validate_roster(&value)?;
-        Ok(value)
-    })
-    .transpose()
+    let row = tx.query_row(
+        "SELECT r.body,r.receipt,r.ordinal,r.request_sha256,r.record_sha256,s.origin
+         FROM issuer_record r JOIN issuer_scope s ON s.epoch=r.epoch AND s.name=r.scope
+         WHERE r.epoch=?1 AND r.scope=?2 AND r.kind=4 AND r.object_id=?3
+         AND r.ordinal<=s.frontier AND r.principal=?4 AND r.command_id=?5
+         AND length(r.body) BETWEEN 1 AND 4096 AND length(CAST(r.receipt AS BLOB)) BETWEEN 1 AND 4096
+         AND length(CAST(s.origin AS BLOB)) BETWEEN 1 AND 128",
+        params![active.epoch,scope,key,ROSTER_PRINCIPAL,roster_command(&key)],
+        |row| Ok((
+            row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?, row.get::<_, u64>(2)?,
+            row.get::<_, Vec<u8>>(3)?, row.get::<_, Vec<u8>>(4)?, row.get::<_, String>(5)?,
+        )),
+    ).optional().map_err(err)?.ok_or("corrupt issuer roster")?;
+    let (body, saved, ordinal, command_sha, record_sha, origin) = row;
+    let roster: IssuerRoster =
+        serde_json::from_slice(&body).map_err(|_| "corrupt issuer roster")?;
+    validate_roster(&roster)?;
+    let receipt: RosterReceipt =
+        serde_json::from_str(&saved).map_err(|_| "corrupt roster receipt")?;
+    let digest: [u8; 32] = Sha256::digest(&body).into();
+    if roster.scope != scope
+        || roster.origin != origin
+        || roster.cluster_id != cluster
+        || roster.version != version
+        || serde_json::to_vec(&roster).map_err(err)? != body
+        || receipt.receiver != authority
+        || receipt.restore_epoch != active.epoch
+        || receipt.scope != scope
+        || receipt.cluster_id != cluster
+        || receipt.version != version
+        || receipt.ordinal != ordinal
+        || receipt.policy_sha256.as_slice() != active.policy.as_slice()
+        || receipt.roster_sha256 != digest
+        || record_sha != digest
+        || command_sha != roster_command_digest(&body)
+        || serde_json::to_string(&receipt).map_err(err)? != saved
+    {
+        return Err("corrupt issuer roster".into());
+    }
+    Ok(Some((roster, receipt)))
 }
 fn validate_roster(roster: &IssuerRoster) -> Result<(), String> {
     fabric_evidence::ReportScope::new(roster.origin.clone(), roster.producer.clone())
@@ -202,6 +276,133 @@ fn validate_roster(roster: &IssuerRoster) -> Result<(), String> {
     Ok(())
 }
 
+fn audit_rosters(tx: &Transaction<'_>, authority: &str, active: &Activation) -> Result<(), String> {
+    let mut records = tx
+        .prepare(
+            "SELECT scope,object_id FROM issuer_record WHERE epoch=?1 AND kind=4
+         AND length(CAST(scope AS BLOB)) BETWEEN 1 AND 128
+         AND length(CAST(object_id AS BLOB)) BETWEEN 3 AND 149 LIMIT 257",
+        )
+        .map_err(err)?;
+    let keys = records
+        .query_map([active.epoch], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(err)?;
+    let total: u64 = tx
+        .query_row(
+            "SELECT coalesce(sum(roster_count),0) FROM issuer_scope WHERE epoch=?1",
+            [active.epoch],
+            |row| row.get(0),
+        )
+        .map_err(err)?;
+    let actual: u64 = tx
+        .query_row(
+            "SELECT count(*) FROM issuer_record WHERE kind=4",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(err)?;
+    if total > 256 || actual != total || keys.len() as u64 != total {
+        return Err("corrupt issuer roster inventory".into());
+    }
+    for (scope, key) in keys {
+        let (cluster, version) = key.rsplit_once(':').ok_or("corrupt issuer roster key")?;
+        let version = version
+            .parse::<u64>()
+            .map_err(|_| "corrupt issuer roster key")?;
+        read_issuer_roster(tx, authority, active, &scope, cluster, version)?
+            .ok_or("corrupt issuer roster key")?;
+    }
+    Ok(())
+}
+
+fn provision_roster(
+    tx: &Transaction<'_>,
+    authority: &str,
+    active: &Activation,
+    roster: &IssuerRoster,
+) -> Result<(), String> {
+    if let Some((existing, _)) = read_issuer_roster(
+        tx,
+        authority,
+        active,
+        &roster.scope,
+        &roster.cluster_id,
+        roster.version,
+    )? {
+        if existing != *roster {
+            return Err("issuer roster version changed".into());
+        }
+        return Ok(());
+    }
+    let (frontier, rows, used, limit, count): (u64, u64, u64, u64, u64) = tx.query_row(
+        "SELECT frontier,row_limit,used_bytes,byte_limit,roster_count FROM issuer_scope WHERE epoch=?1 AND name=?2",
+        params![active.epoch,roster.scope],
+        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
+    ).map_err(err)?;
+    let (total, all_rosters): (u64,u64) = tx.query_row(
+        "SELECT coalesce(sum(used_bytes),0),coalesce(sum(roster_count),0) FROM issuer_scope WHERE epoch=?1",
+        [active.epoch], |row| Ok((row.get(0)?,row.get(1)?)),
+    ).map_err(err)?;
+    if count >= 32 || all_rosters >= 256 {
+        return Err("issuer roster retention limit".into());
+    }
+    let ordinal = frontier
+        .checked_add(1)
+        .filter(|next| *next <= rows)
+        .ok_or("issuer scope row capacity exhausted")?;
+    let body = serde_json::to_vec(roster).map_err(err)?;
+    let receipt = RosterReceipt {
+        receiver: authority.into(),
+        restore_epoch: active.epoch,
+        scope: roster.scope.clone(),
+        cluster_id: roster.cluster_id.clone(),
+        version: roster.version,
+        ordinal,
+        policy_sha256: active
+            .policy
+            .as_slice()
+            .try_into()
+            .map_err(|_| "corrupt issuer policy")?,
+        roster_sha256: Sha256::digest(&body).into(),
+    };
+    let saved = serde_json::to_string(&receipt).map_err(err)?;
+    let charge = (body.len() + saved.len()) as u64;
+    if charge > limit.saturating_sub(used) || charge > active.aggregate.saturating_sub(total) {
+        return Err("issuer roster capacity exhausted".into());
+    }
+    let key = format!("{}:{}", roster.cluster_id, roster.version);
+    tx.execute(
+        "INSERT INTO issuer_record VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        params![
+            active.epoch,
+            roster.scope,
+            ordinal,
+            ROSTER_KIND,
+            ROSTER_PRINCIPAL,
+            roster_command(&key),
+            roster_command_digest(&body).as_slice(),
+            receipt.roster_sha256.as_slice(),
+            key,
+            body,
+            saved
+        ],
+    )
+    .map_err(err)?;
+    let updated = tx.execute(
+        "UPDATE issuer_scope SET frontier=?1,used_bytes=used_bytes+?2,roster_count=roster_count+1
+         WHERE epoch=?3 AND name=?4 AND frontier=?5",
+        params![ordinal,charge,active.epoch,roster.scope,frontier],
+    ).map_err(err)?;
+    if updated != 1 {
+        return Err("stale issuer roster frontier".into());
+    }
+    Ok(())
+}
+
 impl Ledger {
     #[cfg(test)]
     pub(crate) fn test_read_issuer_roster(
@@ -210,9 +411,12 @@ impl Ledger {
         scope: &str,
         cluster: &str,
         version: u64,
-    ) -> Result<Option<IssuerRoster>, String> {
+    ) -> Result<Option<(IssuerRoster, RosterReceipt)>, String> {
         let tx = self.conn.transaction().map_err(err)?;
-        read_issuer_roster(&tx, epoch, scope, cluster, version)
+        let active = activation(&tx)?
+            .filter(|a| a.epoch == epoch)
+            .ok_or("issuer scope unavailable")?;
+        read_issuer_roster(&tx, &self.authority, &active, scope, cluster, version)
     }
     /// First profile keeps issuer epoch, policy and scope limits fixed, though
     /// the operator can rotate, regrant or remove principals at receiver open.
@@ -241,7 +445,7 @@ impl Ledger {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(err)?;
-        tx.execute_batch(SCHEMA).map_err(err)?;
+        prepare_issuer_schema(&tx)?;
         match activation(&tx)? {
             Some(active) if active != requested => {
                 return Err("issuer activation policy, limits or epoch changed".into());
@@ -249,7 +453,7 @@ impl Ledger {
             Some(_) => {}
             None => {
                 tx.execute(
-                    "INSERT INTO issuer_activation VALUES (1,?1,?2,?3,?4)",
+                    "INSERT INTO issuer_activation VALUES (1,2,?1,?2,?3,?4)",
                     params![
                         requested.epoch,
                         requested.policy,
@@ -284,33 +488,7 @@ impl Ledger {
                 ).map_err(err)?;
             }
         }
-        // Audit all retained rows, including omitted versions, before accepting
-        // a new provision. Bound key bytes before transferring them to Rust.
-        let invalid_keys: u64 = tx.query_row("SELECT count(*) FROM issuer_roster WHERE typeof(scope)!='text' OR length(CAST(scope AS BLOB)) NOT BETWEEN 1 AND 128 OR typeof(cluster)!='text' OR length(CAST(cluster AS BLOB)) NOT BETWEEN 1 AND 128 OR typeof(version)!='integer' OR version<=0", [], |r| r.get(0)).map_err(err)?;
-        let retained: u64 = tx
-            .query_row("SELECT count(*) FROM issuer_roster", [], |r| r.get(0))
-            .map_err(err)?;
-        if invalid_keys != 0 || retained > 256 {
-            return Err("corrupt issuer roster".into());
-        }
-        let mut roster_keys = tx.prepare("SELECT epoch,scope,cluster,version FROM issuer_roster ORDER BY epoch,scope,cluster,version").map_err(err)?;
-        let keys = roster_keys
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, u64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, u64>(3)?,
-                ))
-            })
-            .map_err(err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(err)?;
-        drop(roster_keys);
-        for (epoch, scope, cluster, version) in keys {
-            read_issuer_roster(&tx, epoch, &scope, &cluster, version)?
-                .ok_or("corrupt issuer roster")?;
-        }
+        audit_rosters(&tx, &self.authority, &requested)?;
         if provision.rosters.len() > 256 {
             return Err("issuer roster retention limit".into());
         }
@@ -328,75 +506,7 @@ impl Ledger {
             if scope.allowed_origin != roster.origin {
                 return Err("roster origin mismatch".into());
             }
-            if let Some(old) = read_issuer_roster(
-                &tx,
-                requested.epoch,
-                &roster.scope,
-                &roster.cluster_id,
-                roster.version,
-            )? {
-                if old != *roster {
-                    return Err("issuer roster version changed".into());
-                }
-                continue;
-            }
-            let total_count: u64 = tx
-                .query_row("SELECT count(*) FROM issuer_roster", [], |r| r.get(0))
-                .map_err(err)?;
-            let scope_count: u64 = tx
-                .query_row(
-                    "SELECT count(*) FROM issuer_roster WHERE epoch=?1 AND scope=?2",
-                    params![requested.epoch, roster.scope],
-                    |r| r.get(0),
-                )
-                .map_err(err)?;
-            if total_count >= 256 || scope_count >= 32 {
-                return Err("issuer roster retention limit".into());
-            }
-            let cases = serde_json::to_string(&roster.cases).map_err(err)?;
-            let charge = (roster.scope.len()
-                + roster.cluster_id.len()
-                + roster.origin.len()
-                + roster.producer.len()
-                + cases.len()
-                + 8) as u64;
-            let used: u64 = tx
-                .query_row(
-                    "SELECT used_bytes FROM issuer_scope WHERE epoch=?1 AND name=?2",
-                    params![requested.epoch, roster.scope],
-                    |r| r.get(0),
-                )
-                .map_err(err)?;
-            let total: u64 = tx
-                .query_row(
-                    "SELECT coalesce(sum(used_bytes),0) FROM issuer_scope WHERE epoch=?1",
-                    [requested.epoch],
-                    |r| r.get(0),
-                )
-                .map_err(err)?;
-            if charge > scope.max_bytes.saturating_sub(used)
-                || charge > requested.aggregate.saturating_sub(total)
-            {
-                return Err("issuer roster capacity exhausted".into());
-            }
-            tx.execute(
-                "INSERT INTO issuer_roster VALUES (?1,?2,?3,?4,?5,?6,?7)",
-                params![
-                    requested.epoch,
-                    roster.scope,
-                    roster.cluster_id,
-                    roster.version,
-                    roster.origin,
-                    roster.producer,
-                    cases
-                ],
-            )
-            .map_err(err)?;
-            tx.execute(
-                "UPDATE issuer_scope SET used_bytes=used_bytes+?1 WHERE epoch=?2 AND name=?3",
-                params![charge, requested.epoch, roster.scope],
-            )
-            .map_err(err)?;
+            provision_roster(&tx, &self.authority, &requested, roster)?;
         }
         let configured: BTreeSet<_> = principals
             .iter()
@@ -906,36 +1016,91 @@ fn issuer_error(error: issuer::Error) -> String {
 #[cfg(test)]
 mod roster_read_tests {
     use super::*;
+
     #[test]
     fn bounded_roster_read_distinguishes_missing_and_corruption() {
         let mut db = rusqlite::Connection::open_in_memory().unwrap();
         db.execute_batch(SCHEMA).unwrap();
-        db.execute("INSERT INTO issuer_scope(epoch,name,origin,row_limit,byte_limit) VALUES(1,'scope','origin',10,10000)", []).unwrap();
-        db.execute("INSERT INTO issuer_roster VALUES(1,'scope','cluster',1,'origin','producer','[\"a\",\"b\"]')", []).unwrap();
-        for (column, value) in [
-            ("cases", "x".repeat(4097)),
-            ("origin", "x".repeat(129)),
-            ("producer", "x".repeat(129)),
-            ("origin", "other".into()),
-            ("cases", "[ \"a\" ]".into()),
-        ] {
-            let sql = format!("UPDATE issuer_roster SET {column}=?1");
-            db.execute(&sql, [&value]).unwrap();
-            let tx = db.transaction().unwrap();
-            assert!(read_issuer_roster(&tx, 1, "scope", "cluster", 1).is_err());
-            drop(tx);
-            db.execute("UPDATE issuer_roster SET origin='origin',producer='producer',cases='[\"a\",\"b\"]'", []).unwrap();
-        }
+        db.execute(
+            "INSERT INTO issuer_scope(epoch,name,origin,row_limit,byte_limit) VALUES(1,'scope','origin',1,10000)",
+            [],
+        ).unwrap();
+        let active = Activation {
+            epoch: 1,
+            policy: vec![3; 32],
+            reserve: 1024,
+            aggregate: 10_000,
+        };
+        let roster = IssuerRoster {
+            scope: "scope".into(),
+            origin: "origin".into(),
+            producer: "producer".into(),
+            cluster_id: "cluster".into(),
+            version: 1,
+            cases: vec!["a".into(), "b".into()],
+        };
         let tx = db.transaction().unwrap();
+        provision_roster(&tx, "receiver", &active, &roster).unwrap();
+        let (old, original) = read_issuer_roster(&tx, "receiver", &active, "scope", "cluster", 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(old, roster);
+        assert_eq!(original.ordinal, 1);
+        assert!(read_issuer_roster(&tx, "other-receiver", &active, "scope", "cluster", 1).is_err());
         assert!(
-            read_issuer_roster(&tx, 1, "scope", "cluster", 1)
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            read_issuer_roster(&tx, 1, "scope", "cluster", 2)
+            read_issuer_roster(&tx, "receiver", &active, "scope", "cluster", 2)
                 .unwrap()
                 .is_none()
         );
+        provision_roster(&tx, "receiver", &active, &roster).unwrap();
+        let mut second = roster.clone();
+        second.version = 2;
+        assert!(provision_roster(&tx, "receiver", &active, &second).is_err());
+        tx.commit().unwrap();
+
+        for sql in [
+            "UPDATE issuer_record SET body=zeroblob(4097)",
+            "UPDATE issuer_record SET receipt=printf('%4097s','x')",
+            "UPDATE issuer_record SET record_sha256=zeroblob(32)",
+            "UPDATE issuer_record SET request_sha256=zeroblob(32)",
+            "UPDATE issuer_record SET ordinal=2",
+            "UPDATE issuer_scope SET origin='other'",
+        ] {
+            let tx = db.transaction().unwrap();
+            tx.execute(sql, []).unwrap();
+            assert!(
+                read_issuer_roster(&tx, "receiver", &active, "scope", "cluster", 1).is_err(),
+                "{sql}"
+            );
+            tx.rollback().unwrap();
+        }
+        let tx = db.transaction().unwrap();
+        tx.execute("DELETE FROM issuer_record", []).unwrap();
+        assert!(audit_rosters(&tx, "receiver", &active).is_err());
+        tx.rollback().unwrap();
+        let tx = db.transaction().unwrap();
+        audit_rosters(&tx, "receiver", &active).unwrap();
+        assert_eq!(
+            read_issuer_roster(&tx, "receiver", &active, "scope", "cluster", 1).unwrap(),
+            Some((roster, original))
+        );
+    }
+
+    #[test]
+    fn old_private_issuer_schema_requires_explicit_migration() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE issuer_activation(singleton INTEGER PRIMARY KEY); INSERT INTO issuer_activation VALUES(1);")
+            .unwrap();
+        let tx = db.transaction().unwrap();
+        assert_eq!(
+            prepare_issuer_schema(&tx).unwrap_err(),
+            "issuer schema requires reviewed migration"
+        );
+        let retained: u32 = tx
+            .query_row("SELECT singleton FROM issuer_activation", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(retained, 1);
     }
 }

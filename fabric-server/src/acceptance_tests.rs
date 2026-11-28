@@ -2275,26 +2275,35 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
         physical_reserve_bytes: 1 << 20,
         aggregate_bytes: 1 << 18,
         rosters: vec![crate::issuer_config::IssuerRoster {
-            scope: "research".into(),
+            scope: "owner-roster".into(),
             origin: "origin".into(),
             producer: "producer".into(),
             cluster_id: "cluster".into(),
             version: 1,
             cases: vec!["a".into(), "b".into()],
         }],
-        scopes: vec![IssuerScope {
-            name: "research".into(),
-            allowed_origin: "origin".into(),
-            max_bytes: 1 << 16,
-            max_rows: 6,
-            principals: vec![IssuerPrincipal {
-                name: "reviewer".into(),
-                credential_generation: 1,
-                credential_file: credential.clone(),
-                can_submit_corpus: true,
-                disclose_receipts: true,
-            }],
-        }],
+        scopes: vec![
+            IssuerScope {
+                name: "research".into(),
+                allowed_origin: "origin".into(),
+                max_bytes: 1 << 16,
+                max_rows: 6,
+                principals: vec![IssuerPrincipal {
+                    name: "reviewer".into(),
+                    credential_generation: 1,
+                    credential_file: credential.clone(),
+                    can_submit_corpus: true,
+                    disclose_receipts: true,
+                }],
+            },
+            IssuerScope {
+                name: "owner-roster".into(),
+                allowed_origin: "origin".into(),
+                max_bytes: 1 << 16,
+                max_rows: 2,
+                principals: vec![],
+            },
+        ],
     };
     let mut malformed = profile.clone();
     malformed.rosters[0].cases.reverse();
@@ -2315,14 +2324,15 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
         (address, stop, ledger, task)
     };
     let (address, stop, ledger, task) = start_issuer(&profile);
-    assert_eq!(
-        ledger
-            .lock()
-            .unwrap()
-            .test_read_issuer_roster(1, "research", "cluster", 1)
-            .unwrap(),
-        Some(profile.rosters[0].clone())
-    );
+    let first_roster = ledger
+        .lock()
+        .unwrap()
+        .test_read_issuer_roster(1, "owner-roster", "cluster", 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_roster.0, profile.rosters[0]);
+    assert_eq!(first_roster.1.ordinal, 1);
+    assert_eq!(first_roster.1.policy_sha256, profile.policy_sha256);
     let authority = match exchange(&address, READER, &Request::Progress) {
         Response::Progress { authority, .. } => authority,
         other => panic!("unexpected progress: {other:?}"),
@@ -2510,22 +2520,30 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
     next.cases.push("c".into());
     profile.rosters.push(next.clone());
     let (address, stop, ledger, task) = start_issuer(&profile);
-    assert_eq!(
-        ledger
-            .lock()
+    {
+        let mut durable = ledger.lock().unwrap();
+        assert_eq!(
+            durable
+                .test_read_issuer_roster(1, "owner-roster", "cluster", 1)
+                .unwrap(),
+            Some(first_roster)
+        );
+        let (roster, receipt) = durable
+            .test_read_issuer_roster(1, "owner-roster", "cluster", 2)
             .unwrap()
-            .test_read_issuer_roster(1, "research", "cluster", 1)
-            .unwrap(),
-        Some(profile.rosters[0].clone())
-    );
-    assert_eq!(
-        ledger
-            .lock()
-            .unwrap()
-            .test_read_issuer_roster(1, "research", "cluster", 2)
-            .unwrap(),
-        Some(next)
-    );
+            .unwrap();
+        assert_eq!(roster, next);
+        assert_eq!(receipt.ordinal, 2);
+        assert_eq!(receipt.receiver, authority);
+        assert_eq!(receipt.policy_sha256, profile.policy_sha256);
+        assert_eq!(receipt.scope, "owner-roster");
+        assert!(
+            durable
+                .test_read_issuer_roster(1, "research", "cluster", 2)
+                .unwrap()
+                .is_none()
+        );
+    }
     assert!(
         matches!(submit(&address, ROTATED, first), Response::CorpusRecordIssued { receipt } if receipt == saved)
     );
