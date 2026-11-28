@@ -27,8 +27,16 @@ document.getElementById('enable').addEventListener('click', async event => {
       build = JSON.parse(new TextDecoder('utf-8', {fatal:true}).decode(bytes));
     } finally { clearTimeout(fetchDeadline); }
     if (!/^[a-f0-9]{64}$/.test(build.generation)) throw Error('Invalid build.');
-    const reg = await navigator.serviceWorker.register('/pwa/app/sw.js', {scope:'/pwa/app/', updateViaCache:'none'});
-    await reg.update();
+    const expectedScope = new URL('/pwa/app/', location.origin).href;
+    const expectedScript = new URL('/pwa/app/sw.js', location.origin).href;
+    let reg = await navigator.serviceWorker.getRegistration(expectedScope);
+    if (reg) {
+      if (reg.scope !== expectedScope || [reg.installing, reg.waiting, reg.active].some(worker => worker && worker.scriptURL !== expectedScript)) throw Error('Unexpected registration.');
+      await reg.update();
+    } else {
+      reg = await navigator.serviceWorker.register(expectedScript, {scope:expectedScope, updateViaCache:'none'});
+      if (reg.scope !== expectedScope || [reg.installing, reg.waiting, reg.active].some(worker => worker && worker.scriptURL !== expectedScript)) throw Error('Unexpected registration.');
+    }
     const deadline = Date.now() + 20000;
     while ((reg.installing || (reg.active && reg.active.state === 'activating')) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve,100));
     if (reg.installing || (reg.active && reg.active.state === 'activating')) throw Error('Preparation timed out.');

@@ -40,11 +40,14 @@ try {
     worker.postMessage('fabric-shell-token', [channel.port2]);
   });
   if (token !== '${token}' || navigator.serviceWorker.controller !== worker) throw Error('Stale shell');
-  status.textContent = navigator.onLine ? 'Public shell active. Queries require current authorization.' : 'Offline: public shell only; queries require a connection.';
   const bindings = await import('${scope+names[2]}');
   const wasm = await bindings.default({module_or_path:'${scope+names[3]}'});
   window.wasmBindings = bindings;
   dispatchEvent(new CustomEvent('TrunkApplicationStarted', {detail:{wasm}}));
+  const showConnectivity = () => { status.textContent = navigator.onLine ? 'Browser reports online. Connection and authorization are checked when querying.' : 'Browser reports offline. The public shell is available; queries need a connection and authorization.'; };
+  showConnectivity();
+  window.addEventListener('online', showConnectivity);
+  window.addEventListener('offline', showConnectivity);
 } catch (_) { status.textContent = 'Public shell unavailable or stale. Return to /pwa/ and enable it again.'; }
 </script></body></html>`;
 // A simple high-contrast F mark within the safe central region of each square.
