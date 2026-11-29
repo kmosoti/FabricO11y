@@ -317,6 +317,15 @@ stored version order, evaluation and receipt consistency, and event identity.
 Keep the local position with its original journal. Its checks do not
 authenticate the history or re-evaluate lifecycle decisions.
 
+The optional loopback receiver can serve an existing journal through the
+same exclusive journal owner. A dedicated credential grants one named reader
+access to the journal's authority and provision. Both the CLI and optional
+MCP stdio reader consume bounded pages and can resume from a verified receipt.
+The CLI persists its checkpoint after output flush. An interrupted invocation
+can replay immutable event IDs. The MCP caller persists its own receipt anchor.
+A missing or changed anchor returns a gap. See [local alert readers](settings.md#local-alert-readers)
+for provisioning and the trusted local endpoint requirement.
+
 ```mermaid
 flowchart LR
     EVAL["Provisioned scope and evaluation"] --> CHECK["Expected version and exact replay"]
@@ -326,6 +335,9 @@ flowchart LR
     INTENT --> LEASE["One-shot local lease"]
     LEASE --> UNCERTAIN["Uncertain after expiry, abandon or reopen"]
     COMMIT --> READ["Ordered local pages at a fixed version"]
+    READ --> INBOX["Optional grant-bound local inbox"]
+    INBOX --> CLI["CLI checkpoint after output flush"]
+    INBOX --> MCP["MCP caller receipt anchor"]
 ```
 
 ### Frozen experiment snapshots

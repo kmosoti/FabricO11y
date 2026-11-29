@@ -690,3 +690,13 @@ date = 2026-11-28
 added_by = "agent"
 human_ratified = false
 related = ["D-0217", "D-0218"]
+
+[[records]]
+id = "D-0308"
+source_path = "knowledge/decisions/D-0308-local-alert-history-access.md"
+title = "Local alert history access"
+type = "decision"
+status = "proposed"
+date = 2026-11-28
+added_by = "agent"
+human_ratified = false
