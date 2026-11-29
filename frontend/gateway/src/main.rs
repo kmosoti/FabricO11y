@@ -92,6 +92,23 @@ async fn handle(
         None
     };
     if let Some(status) = deny {
+        // A proxy may still be writing the request body when the policy rejects it.
+        // Consume only bounded, unambiguous framing before closing the connection;
+        // keep the original policy status for missing or invalid framing.
+        if status == StatusCode::FORBIDDEN
+            && let Ok(n) = length(req.headers())
+        {
+            let mut body = req.into_body();
+            let mut remaining = n;
+            while let Some(frame) = body.frame().await {
+                let Ok(frame) = frame else { break };
+                let Ok(chunk) = frame.into_data() else { break };
+                let Some(next) = remaining.checked_sub(chunk.len()) else {
+                    break;
+                };
+                remaining = next;
+            }
+        }
         return Ok(rejected(status));
     }
     let n = match length(req.headers()) {
@@ -456,6 +473,88 @@ mod tests {
             !bad_socket.exists(),
             "expired listener must release its socket"
         );
+    }
+
+    #[tokio::test]
+    async fn denied_fragmented_body_is_drained_without_backend_connection() {
+        let root = tempfile::tempdir_in(std::env::var_os("TMPDIR").expect("disk TMPDIR")).unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let credential = root.path().join("reader");
+        fs::write(&credential, "fixture-reader-credential").unwrap();
+        fs::set_permissions(&credential, fs::Permissions::from_mode(0o600)).unwrap();
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = backend.local_addr().unwrap().to_string();
+        let path = root.path().join("gateway.sock");
+        let config = Arc::new(Config {
+            policy: QueryPolicy::new("auth-1".into(), vec!["alpha".into()]).unwrap(),
+            client: FabricQueryClient::with_bin(None, endpoint, credential)
+                .with_direct_socket(true),
+            origin: "https://example.test".into(),
+            host: "example.test".into(),
+            expires: Instant::now() + Duration::from_secs(10),
+        });
+        let server_path = path.clone();
+        let task = tokio::spawn(async move { serve(server_path, config).await.unwrap() });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !path.exists() {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        for headers in [
+            "Host: example.test\r\n",
+            "Host: wrong.test\r\nOrigin: https://example.test\r\n",
+        ] {
+            let mut stream = UnixStream::connect(&path).await.unwrap();
+            let head = format!(
+                "POST /api/v1/query HTTP/1.1\r\n{headers}Content-Type: application/json\r\nContent-Length: 4\r\n\r\n"
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(b"ab").await.unwrap();
+            let mut first = [0u8; 1];
+            assert!(
+                tokio::time::timeout(Duration::from_millis(150), stream.read(&mut first))
+                    .await
+                    .is_err(),
+                "denial closed or responded before body completion"
+            );
+            stream.write_all(b"cd").await.unwrap();
+            let mut response = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut response))
+                .await
+                .unwrap()
+                .unwrap();
+            let response = String::from_utf8(response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 403"));
+            assert!(
+                response
+                    .to_ascii_lowercase()
+                    .contains("cache-control: no-store")
+            );
+        }
+        for framing in [
+            String::new(),
+            format!("Content-Length: {}\r\n", MAX_INPUT_BYTES + 1),
+            "Transfer-Encoding: chunked\r\n".to_owned(),
+        ] {
+            let mut stream = UnixStream::connect(&path).await.unwrap();
+            let head =
+                format!("POST /api/v1/query HTTP/1.1\r\nHost: example.test\r\n{framing}\r\n");
+            stream.write_all(head.as_bytes()).await.unwrap();
+            let mut response = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut response))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(response.starts_with(b"HTTP/1.1 403"));
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), backend.accept())
+                .await
+                .is_err(),
+            "denied request reached backend"
+        );
+        task.abort();
+        let _ = task.await;
     }
 
     #[tokio::test]
