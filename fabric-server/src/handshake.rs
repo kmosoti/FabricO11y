@@ -23,6 +23,7 @@ pub(crate) struct HandshakeAuth {
     pub nodes: BTreeMap<String, String>,
     pub writers: BTreeMap<String, String>,
     pub writer_bindings: BTreeMap<String, WriterBinding>,
+    pub alerts: BTreeMap<String, (String, String)>,
     pub authority: String,
 }
 
@@ -31,6 +32,7 @@ impl HandshakeAuth {
         std::iter::once(self.reader.as_str())
             .chain(self.nodes.values().map(String::as_str))
             .chain(self.writers.values().map(String::as_str))
+            .chain(self.alerts.values().map(|(_, secret)| secret.as_str()))
     }
 
     pub(crate) fn verify_proof(
@@ -64,6 +66,15 @@ impl HandshakeAuth {
                 });
             }
         }
+        for (principal, (provision, secret)) in &self.alerts {
+            if verify_client_proof(secret, client_nonce, server_nonce, proof) {
+                return Some(ProofPeer {
+                    scope: CredentialScope::Alert(principal.clone(), provision.clone()),
+                    secret: secret.clone(),
+                    authority: self.authority.clone(),
+                });
+            }
+        }
         None
     }
 }
@@ -80,6 +91,7 @@ enum CredentialScope {
     Reader,
     Node(String),
     Writer(WriterBinding),
+    Alert(String, String),
 }
 
 // A handshake proof alone is not a grant for the request body.
@@ -125,14 +137,24 @@ impl AuthenticatedGrant {
     }
     pub(crate) fn node(&self) -> Option<&str> {
         match &self.scope {
-            CredentialScope::Reader | CredentialScope::Writer(_) => None,
+            CredentialScope::Reader | CredentialScope::Writer(_) | CredentialScope::Alert(_, _) => {
+                None
+            }
             CredentialScope::Node(origin) => Some(origin),
         }
     }
     pub(crate) fn writer(&self) -> Option<&WriterBinding> {
         match &self.scope {
             CredentialScope::Writer(writer) => Some(writer),
-            CredentialScope::Reader | CredentialScope::Node(_) => None,
+            CredentialScope::Reader | CredentialScope::Node(_) | CredentialScope::Alert(_, _) => {
+                None
+            }
+        }
+    }
+    pub(crate) fn alert(&self) -> Option<(&str, &str)> {
+        match &self.scope {
+            CredentialScope::Alert(principal, provision) => Some((principal, provision)),
+            _ => None,
         }
     }
     pub(crate) fn authority(&self) -> &str {

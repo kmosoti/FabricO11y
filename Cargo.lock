@@ -1574,6 +1574,7 @@ dependencies = [
  "chrono",
  "fabric",
  "fabric-alert",
+ "fabric-ops",
  "fabric-query",
  "hmac",
  "parking_lot",
