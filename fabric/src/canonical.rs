@@ -418,7 +418,7 @@ pub struct AlertInboxEntry {
     pub evaluation_time: u64,
     pub lifecycle: AlertLifecycle,
     pub validity: AlertValidity,
-    /// An issuer-provided evidence reference. The page grants no evidence read.
+    /// The evaluation's declared evidence digest. Evidence reads use a separate grant.
     pub evidence_reference: Option<[u8; 32]>,
     pub work_state: Option<AlertWorkState>,
 }
