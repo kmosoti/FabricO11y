@@ -340,6 +340,16 @@ added_by = "agent"
 human_ratified = false
 
 [[records]]
+id = "D-0400"
+source_path = "knowledge/decisions/D-0400-corpus-diff-cli.md"
+title = "Caller-bound corpus dependency diff CLI"
+type = "decision"
+status = "active"
+date = 2026-11-28
+added_by = "agent"
+human_ratified = false
+
+[[records]]
 id = "D-0399"
 source_path = "knowledge/decisions/D-0399-bounded-receipt-batch.md"
 title = "Fixed-barrier exact receipt batches"
