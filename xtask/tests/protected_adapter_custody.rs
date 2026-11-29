@@ -42,7 +42,7 @@ fn binary(name: &str) -> PathBuf {
 fn sha256(bytes: &[u8]) -> String {
     // Independent of the implementation's hash helper, as in deployment_profiles.
     let mut child = Owned(
-        Command::new("sha256sum")
+        Command::new("/usr/bin/sha256sum")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -52,8 +52,8 @@ fn sha256(bytes: &[u8]) -> String {
     let mut stdout = child.0.stdout.take().unwrap();
     let mut digest = String::new();
     use std::io::Read;
-    stdout.read_to_string(&mut digest).unwrap();
     assert!(bounded_wait(&mut child.0).success());
+    stdout.read_to_string(&mut digest).unwrap();
     digest.split_whitespace().next().unwrap().to_owned()
 }
 fn start_spindle(bin: &Path, config: &Path, log: &Path) -> Owned {
