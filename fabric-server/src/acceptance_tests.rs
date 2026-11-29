@@ -1396,7 +1396,8 @@ fn alert_inbox_native_cursor_is_scoped_and_freezes_frontier() {
     use crate::alert_journal::{AlertJournal, Provision};
     use fabric_alert::{Direction, Evaluation, Rule, Sample};
     let root = tempfile::tempdir_in(std::env::var_os("TMPDIR").expect("disk TMPDIR")).unwrap();
-    let config = config(root.path());
+    let mut config = config(root.path());
+    let cli = std::env::var_os("FABRIC_ALERT_INBOX_CLI_TEST_BIN");
     let initial = Server::open(config.clone()).unwrap();
     let authority = initial.reads.authority.clone();
     drop(initial);
@@ -1476,8 +1477,84 @@ fn alert_inbox_native_cursor_is_scoped_and_freezes_frontier() {
     )
     .unwrap();
     let address = server.address();
+    if cli.is_some() {
+        // Keep the address unchanged across SQLite owner restart.
+        config.listen = address.clone();
+    }
     let stop = server.stop_handle();
     let task = thread::spawn(move || server.serve().unwrap());
+    let checkpoint_dir = root.path().join("cli-checkpoint");
+    fs::create_dir(&checkpoint_dir).unwrap();
+    fs::set_permissions(&checkpoint_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let checkpoint_path = checkpoint_dir.join("position");
+    let cli_command = |endpoint: &str, credential: &str, expected: &str, format: &str| {
+        let binary = cli.as_ref().expect("guard supplied exact CLI executable");
+        assert!(Path::new(binary).is_absolute());
+        let mut command = std::process::Command::new(binary);
+        command
+            .arg(format)
+            .args(["alert-inbox", "--endpoint", endpoint, "--credential-file"])
+            .arg(root.path().join(credential))
+            .args([
+                "--expected-authority",
+                &authority,
+                "--expected-provision",
+                expected,
+            ])
+            .arg("--checkpoint")
+            .arg(&checkpoint_path)
+            .args(["--limit", "1"]);
+        command
+    };
+    let run_page = |endpoint: &str, ordinal: u64| {
+        let output = cli_command(endpoint, "alice", "journal-1", "--json")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let entries = parsed["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), usize::from(ordinal != 0));
+        if ordinal != 0 {
+            assert_eq!(entries[0]["ordinal"], ordinal);
+        }
+        parsed
+    };
+    if cli.is_some() {
+        for (credential, provision, format) in [
+            ("reader", "journal-1", "--json"),
+            ("alice", "different-journal", "--json"),
+            ("alice", "journal-1", "--table"),
+        ] {
+            let output = cli_command(&address, credential, provision, format)
+                .output()
+                .unwrap();
+            assert!(!output.status.success() && output.stdout.is_empty());
+            assert!(!checkpoint_path.exists());
+        }
+        assert_eq!(run_page(&address, 1)["more"], true);
+        let retained = fs::read(&checkpoint_path).unwrap();
+        let changed_principal = cli_command(&address, "bob", "journal-1", "--json")
+            .output()
+            .unwrap();
+        assert!(!changed_principal.status.success() && changed_principal.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&changed_principal.stderr).contains("identity mismatch"));
+        assert_eq!(fs::read(&checkpoint_path).unwrap(), retained);
+        let full = fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let cannot_write = cli_command(&address, "alice", "journal-1", "--json")
+            .stdout(full)
+            .output()
+            .unwrap();
+        assert!(!cannot_write.status.success());
+        assert!(String::from_utf8_lossy(&cannot_write.stderr).contains("output failed"));
+        assert_eq!(fs::read(&checkpoint_path).unwrap(), retained);
+    }
     assert!(
         matches!(exchange(&address, "alice-alert-secret-for-test", &Request::AlertInboxPageBound { limit: 1 }),
         Response::AlertInboxPageBound { version: 1, authority: ref found_authority, ref principal, provision: ref found_provision, through: 2, ref entries, .. }
@@ -1673,6 +1750,29 @@ fn alert_inbox_native_cursor_is_scoped_and_freezes_frontier() {
         matches!(exchange(&address, "alice-alert-secret-for-test", &resume(latest)),
         Response::AlertInboxPage { through: 3, entries, next_cursor: None, .. } if entries.is_empty())
     );
+    if cli.is_some() {
+        let second = run_page(&address, 2);
+        let third = run_page(&address, 3);
+        assert_eq!(second["entries"][0]["event_id"], second_id);
+        assert_eq!(
+            third["entries"][0]["event_id"],
+            local.entries[2].event.receipt.event_id
+        );
+        let retained = fs::read(&checkpoint_path).unwrap();
+        assert_eq!(run_page(&address, 0)["more"], false);
+        assert_eq!(fs::read(&checkpoint_path).unwrap(), retained);
+        let retained_text = std::str::from_utf8(&retained).unwrap();
+        let unavailable = retained_text.replacen("\"ordinal\":3", "\"ordinal\":9", 1);
+        assert_ne!(unavailable, retained_text);
+        fs::write(&checkpoint_path, unavailable.as_bytes()).unwrap();
+        let output = cli_command(&address, "alice", "journal-1", "--json")
+            .output()
+            .unwrap();
+        assert!(!output.status.success() && output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("resume gap"));
+        assert_eq!(fs::read(&checkpoint_path).unwrap(), unavailable.as_bytes());
+        println!("bound CLI checkpoint verified across local refusal and SQLite owner restart");
+    }
     stop.store(true, Ordering::SeqCst);
     task.join().unwrap();
 }
