@@ -304,7 +304,7 @@ async fn run() -> Result<(), String> {
         std::process::exit(production_ready::run(&cli, &matches, args, format).await);
     }
     if let Commands::AlertInbox(args) = &cli.command {
-        return alert_inbox::run(args, cli.arrow || cli.table);
+        return alert_inbox::run(args, format != OutputFormat::Json);
     }
     let (profile_path, profile) = settings::load_profile(cli.config.as_deref())?;
     let (data_dir, _) = settings::data_dir(&cli, &matches, &profile);
