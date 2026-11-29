@@ -84,6 +84,116 @@ pub struct Config {
     #[serde(default = "connections")]
     pub max_connections: usize,
 }
+// Dedicated CLI deserialization keeps the public `Config` wire shape unchanged.
+// Fields are explicit because serde flatten and an inner deny_unknown_fields
+// cannot safely be combined with an optional sibling profile.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServeConfig {
+    listen: String,
+    storage: PathBuf,
+    projection: PathBuf,
+    quota_bytes: u64,
+    projection_quota_bytes: u64,
+    reader_credential_file: PathBuf,
+    nodes: Vec<NodeGrant>,
+    #[serde(default)]
+    decision_writers: Vec<DecisionWriterGrant>,
+    #[serde(default)]
+    node_quota_bytes: BTreeMap<String, u64>,
+    #[serde(default)]
+    engine_endpoint: Option<String>,
+    #[serde(default)]
+    engine_auth_token_file: Option<PathBuf>,
+    #[serde(default)]
+    allow_unauthenticated_loopback_engine: bool,
+    #[serde(default = "connections")]
+    max_connections: usize,
+    #[serde(default)]
+    alert_inbox: Option<ServeAlertInbox>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServeAlertInbox {
+    journal_path: PathBuf,
+    provision_id: String,
+    provision: alert_journal::Provision,
+    readers: Vec<ServeAlertReader>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServeAlertReader {
+    principal: String,
+    credential_file: PathBuf,
+}
+impl ServeConfig {
+    fn open(self) -> Result<Server, String> {
+        let config = Config {
+            listen: self.listen,
+            storage: self.storage,
+            projection: self.projection,
+            quota_bytes: self.quota_bytes,
+            projection_quota_bytes: self.projection_quota_bytes,
+            reader_credential_file: self.reader_credential_file,
+            nodes: self.nodes,
+            decision_writers: self.decision_writers,
+            node_quota_bytes: self.node_quota_bytes,
+            engine_endpoint: self.engine_endpoint,
+            engine_auth_token_file: self.engine_auth_token_file,
+            allow_unauthenticated_loopback_engine: self.allow_unauthenticated_loopback_engine,
+            max_connections: self.max_connections,
+        };
+        let Some(inbox) = self.alert_inbox else {
+            return Server::open(config);
+        };
+        let address: SocketAddr = config
+            .listen
+            .parse()
+            .map_err(|_| "invalid listen address")?;
+        if !address.ip().is_loopback() {
+            return Err("alert inbox requires loopback listen".into());
+        }
+        // An inbox serves an already provisioned journal, not an implicit empty one.
+        // AlertJournal::open repeats the identity, private-directory and disk checks.
+        let metadata =
+            fs::symlink_metadata(&inbox.journal_path).map_err(|_| "alert journal unavailable")?;
+        if !metadata.is_dir()
+            || metadata.file_type().is_symlink()
+            || metadata.uid() != rustix::process::getuid().as_raw()
+            || metadata.mode() & 0o077 != 0
+        {
+            return Err("alert journal unavailable".into());
+        }
+        let database = fs::symlink_metadata(inbox.journal_path.join("alert.sqlite"))
+            .map_err(|_| "alert journal unavailable")?;
+        if !database.is_file()
+            || database.file_type().is_symlink()
+            || database.uid() != rustix::process::getuid().as_raw()
+            || database.mode() & 0o077 != 0
+        {
+            return Err("alert journal unavailable".into());
+        }
+        let journal = alert_journal::AlertJournal::open(&inbox.journal_path, inbox.provision)
+            .map_err(|_| "alert journal unavailable")?;
+        let grants = inbox
+            .readers
+            .into_iter()
+            .map(|reader| alert_inbox::AlertReaderGrant {
+                principal: reader.principal,
+                provision_id: inbox.provision_id.clone(),
+                credential_file: reader.credential_file,
+            })
+            .collect();
+        Server::open_with_alert_inbox(
+            config,
+            alert_inbox::AlertInboxConfig {
+                provision_id: inbox.provision_id,
+                journal: Arc::new(Mutex::new(journal)),
+                grants,
+            },
+        )
+    }
+}
 fn connections() -> usize {
     resources::DEFAULT_RECEIVER_CONNECTIONS
 }
@@ -170,6 +280,12 @@ pub struct Server {
 }
 impl Server {
     pub fn open(config: Config) -> Result<Self, String> {
+        Self::open_inner(config, None)
+    }
+    fn open_inner(
+        config: Config,
+        inbox: Option<alert_inbox::AlertInboxConfig>,
+    ) -> Result<Self, String> {
         let address: SocketAddr = config
             .listen
             .parse()
@@ -314,7 +430,7 @@ impl Server {
             return Err("projection ahead of canonical history; rebuild required".into());
         }
         let projection = Arc::new(Mutex::new(projection_state));
-        let auth = Auth {
+        let mut auth = Auth {
             reader,
             nodes,
             writers,
@@ -325,7 +441,7 @@ impl Server {
             eprintln!("fabric-server: self-telemetry disabled: {error}");
             None
         });
-        let reads = {
+        let mut reads = {
             let state = ledger.lock().map_err(|_| "canonical lock")?;
             Arc::new(ReadState {
                 pressure: AtomicBool::new(false),
@@ -348,6 +464,13 @@ impl Server {
                 alert_inbox: None,
             })
         };
+        if let Some(inbox) = inbox {
+            Self::configure_alert_inbox(
+                &mut auth,
+                Arc::get_mut(&mut reads).ok_or("alert reads shared")?,
+                inbox,
+            )?;
+        }
         let listener = TcpListener::bind(address).map_err(|e| e.to_string())?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         Ok(Self {
@@ -366,7 +489,13 @@ impl Server {
         config: Config,
         inbox: alert_inbox::AlertInboxConfig,
     ) -> Result<Self, String> {
-        let mut server = Self::open(config)?;
+        Self::open_inner(config, Some(inbox))
+    }
+    fn configure_alert_inbox(
+        auth: &mut Auth,
+        reads: &mut ReadState,
+        inbox: alert_inbox::AlertInboxConfig,
+    ) -> Result<(), String> {
         let valid = |s: &str| {
             !s.is_empty()
                 && s.len() <= 128
@@ -378,11 +507,10 @@ impl Server {
         }
         {
             let journal = inbox.journal.try_lock().map_err(|_| "alert inbox busy")?;
-            if journal.provision().authority != server.reads.authority {
+            if journal.provision().authority != reads.authority {
                 return Err("alert inbox authority mismatch".into());
             }
         }
-        let auth = Arc::get_mut(&mut server.auth).ok_or("alert auth shared")?;
         if 1 + auth.nodes.len() + auth.writers.len() + inbox.grants.len()
             > canonical::MAX_SERVER_PROOFS
         {
@@ -409,10 +537,8 @@ impl Server {
             auth.alerts
                 .insert(grant.principal.clone(), (grant.provision_id.clone(), token));
         }
-        Arc::get_mut(&mut server.reads)
-            .ok_or("alert reads shared")?
-            .alert_inbox = Some(alert_inbox::Runtime::new(inbox)?);
-        Ok(server)
+        reads.alert_inbox = Some(alert_inbox::Runtime::new(inbox)?);
+        Ok(())
     }
     pub fn address(&self) -> String {
         self.listener
@@ -1726,7 +1852,7 @@ pub fn cli() -> Result<(), String> {
             Ok(())
         }
         ["serve", config] => {
-            let server = Server::open(fabric::config::load(Path::new(config))?)?;
+            let server = fabric::config::load::<ServeConfig>(Path::new(config))?.open()?;
             let stop = server.stop_handle();
             let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
             thread::Builder::new()
@@ -2664,5 +2790,108 @@ mod config_example_test {
                 .is_loopback()
         );
         assert_eq!(config.nodes.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod serve_config_tests {
+    use super::*;
+    use fabric_alert::{Direction, Rule};
+    fn base() -> serde_json::Value {
+        serde_json::json!({"listen":"127.0.0.1:0", "storage":"/data/canonical", "projection":"/data/projection",
+            "quota_bytes":16777216, "projection_quota_bytes":4194304, "reader_credential_file":"/data/reader",
+            "nodes":[{"origin":"origin", "credential_file":"/data/node"}]})
+    }
+    fn profile() -> serde_json::Value {
+        let provision = alert_journal::Provision {
+            version: 1,
+            authority: "authority".into(),
+            scope: "alerts".into(),
+            capacity: 8,
+            rule: Rule {
+                rule_id: [1; 16],
+                instance_id: [2; 16],
+                revision: 1,
+                profile: [3; 32],
+                source: [4; 32],
+                direction: Direction::Above,
+                trigger: 10,
+                recovery: 5,
+                firing_hold: 2,
+                recovery_hold: 2,
+            },
+        };
+        serde_json::json!({"journal_path":"/data/journal", "provision_id":"journal-1", "provision":provision,
+            "readers":[{"principal":"reader-1", "credential_file":"/data/alert-reader"}]})
+    }
+    #[test]
+    fn serve_config_accepts_existing_example_and_strict_optional_profile() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../config/server.toml");
+        let common: Config = fabric::config::load(&path).unwrap();
+        let serve: ServeConfig = fabric::config::load(&path).unwrap();
+        assert_eq!(serve.listen, common.listen);
+        assert_eq!(serve.storage, common.storage);
+        assert_eq!(serve.max_connections, common.max_connections);
+        assert!(serve.alert_inbox.is_none());
+        let scratch =
+            tempfile::tempdir_in(std::env::var_os("TMPDIR").expect("disk TMPDIR")).unwrap();
+        let toml_path = scratch.path().join("server.toml");
+        let bytes = |value: u8, count: usize| vec![value.to_string(); count].join(",");
+        let document = format!(
+            r#"version = 1
+listen = "127.0.0.1:0"
+storage = "/data/canonical"
+projection = "/data/projection"
+quota_bytes = 16777216
+projection_quota_bytes = 4194304
+reader_credential_file = "/data/reader"
+[[nodes]]
+origin = "origin"
+credential_file = "/data/node"
+[alert_inbox]
+journal_path = "/data/journal"
+provision_id = "journal-1"
+[alert_inbox.provision]
+version = 1
+authority = "authority"
+scope = "alerts"
+capacity = 8
+[alert_inbox.provision.rule]
+rule_id = [{}]
+instance_id = [{}]
+revision = 1
+profile = [{}]
+source = [{}]
+direction = "Above"
+trigger = 10
+recovery = 5
+firing_hold = 2
+recovery_hold = 2
+[[alert_inbox.readers]]
+principal = "reader-1"
+credential_file = "/data/alert-reader"
+"#,
+            bytes(1, 16),
+            bytes(2, 16),
+            bytes(3, 32),
+            bytes(4, 32)
+        );
+        fs::write(&toml_path, document).unwrap();
+        let parsed: ServeConfig = fabric::config::load(&toml_path).unwrap();
+        assert_eq!(parsed.alert_inbox.unwrap().readers[0].principal, "reader-1");
+        let mut input = base();
+        assert!(serde_json::from_value::<Config>(input.clone()).is_ok());
+        input["alert_inbox"] = profile();
+        let serve: ServeConfig = serde_json::from_value(input.clone()).unwrap();
+        let profile = serve.alert_inbox.unwrap();
+        assert_eq!(profile.provision_id, "journal-1");
+        assert_eq!(profile.provision.scope, "alerts");
+        assert_eq!(profile.readers[0].principal, "reader-1");
+        assert!(serde_json::from_value::<Config>(input.clone()).is_err());
+        input["alert_inbox"]["unexpected"] = true.into();
+        assert!(serde_json::from_value::<ServeConfig>(input).is_err());
+        let mut input = base();
+        input["unexpected"] = true.into();
+        assert!(serde_json::from_value::<ServeConfig>(input).is_err());
     }
 }
