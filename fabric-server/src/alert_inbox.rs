@@ -53,7 +53,8 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 fn unhex(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2)
+    let (pairs, remainder) = s.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty()
         || s.len() > 4096
         || !s
             .bytes()
@@ -61,8 +62,8 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
     {
         return None;
     }
-    s.as_bytes()
-        .chunks_exact(2)
+    pairs
+        .iter()
         .map(|b| u8::from_str_radix(std::str::from_utf8(b).ok()?, 16).ok())
         .collect()
 }
