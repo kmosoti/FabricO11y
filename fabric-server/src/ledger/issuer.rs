@@ -11,7 +11,7 @@ use fabric_corpus::{RevisionBody, SourceClaim};
 use fabric_evidence::issuer::{
     self, Binding, Decision, Grant, Prior, Receipt, RecordKind, Request,
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -166,34 +166,17 @@ fn activation(tx: &Transaction<'_>) -> Result<Option<Activation>, String> {
     .map_err(err)
 }
 
-pub(super) fn verify_persisted_reserve(
-    conn: &Connection,
-    directory: &std::os::fd::OwnedFd,
-) -> Result<bool, String> {
-    let has_activation: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='issuer_activation')",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(err)?;
-    if !has_activation {
-        return Ok(true);
-    }
-    let active: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='issuer_activation' AND EXISTS(SELECT 1 FROM issuer_activation WHERE singleton=1))",
-        [], |row| row.get(0),
-    ).map_err(err)?;
-    if !active {
-        return Ok(true);
-    }
-    let row = conn.query_row(
+fn verify_reserve(tx: &Transaction<'_>, directory: &std::os::fd::OwnedFd) -> Result<(), String> {
+    let Some((_, _, reserve, _)) = activation(tx)? else {
+        return Err("issuer raw reserve unavailable; new commits refused".into());
+    };
+    let row = tx.query_row(
         "SELECT device,inode,file_bytes,capacity_bytes,generation FROM issuer_reserve_identity WHERE singleton=1",
         [],
         |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, Vec<u8>>(3)?, r.get::<_, Vec<u8>>(4)?)),
-    ).optional();
-    let Ok(Some((device, inode, file_bytes, capacity_bytes, generation))) = row else {
-        return Ok(false);
+    ).optional().map_err(|_| "issuer raw reserve unavailable; new commits refused")?;
+    let Some((device, inode, file_bytes, capacity_bytes, generation)) = row else {
+        return Err("issuer raw reserve unavailable; new commits refused".into());
     };
     let (Ok(device), Ok(inode), Ok(file_bytes), Ok(capacity_bytes), Ok(generation)) = (
         <[u8; 8]>::try_from(device),
@@ -202,7 +185,7 @@ pub(super) fn verify_persisted_reserve(
         <[u8; 8]>::try_from(capacity_bytes),
         <[u8; 16]>::try_from(generation),
     ) else {
-        return Ok(false);
+        return Err("issuer raw reserve unavailable; new commits refused".into());
     };
     let identity = super::issuer_reserve::Identity {
         device: u64::from_le_bytes(device),
@@ -211,6 +194,9 @@ pub(super) fn verify_persisted_reserve(
         capacity_bytes: u64::from_le_bytes(capacity_bytes),
         generation,
     };
+    if identity.capacity_bytes != reserve {
+        return Err("issuer raw reserve unavailable; new commits refused".into());
+    }
     let database = std::fs::File::from(
         rustix::fs::openat(
             directory,
@@ -221,22 +207,33 @@ pub(super) fn verify_persisted_reserve(
                 | rustix::fs::OFlags::NONBLOCK,
             rustix::fs::Mode::empty(),
         )
-        .map_err(err)?,
+        .map_err(|_| "issuer raw reserve unavailable; new commits refused")?,
     );
-    Ok(super::issuer_reserve::verify(directory.as_fd(), database.as_fd(), &identity).is_ok())
+    super::issuer_reserve::verify(directory.as_fd(), database.as_fd(), &identity)
+        .map_err(|_| "issuer raw reserve unavailable; new commits refused")
 }
 
 fn provision_physical_reserve(
     ledger: &Ledger,
     tx: &Transaction<'_>,
     bytes: u64,
+    allow_allocate: bool,
 ) -> Result<(), String> {
-    let has_identity: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='issuer_reserve_identity' AND EXISTS(SELECT 1 FROM issuer_reserve_identity WHERE singleton=1))", [], |r| r.get(0)).map_err(err)?;
-    if has_identity {
-        if !ledger.issuer_reserve_ok {
-            return Err("issuer raw reserve unavailable; explicit reprovision required".into());
-        }
+    if !allow_allocate {
         return Ok(());
+    }
+    let identity_row: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM issuer_reserve_identity WHERE singleton=1)",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(err)?;
+    if identity_row {
+        return Err(
+            "issuer raw reserve identity exists without activation; explicit migration required"
+                .into(),
+        );
     }
     let mut generation = [0u8; 16];
     std::fs::File::open("/dev/urandom")
@@ -609,6 +606,7 @@ impl Ledger {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(err)?;
         prepare_issuer_schema(&tx)?;
+        let was_active = activation(&tx)?.is_some();
         match activation(&tx)? {
             Some(active) if active != requested => {
                 return Err("issuer activation policy, limits or epoch changed".into());
@@ -707,9 +705,8 @@ impl Ledger {
             return Err("issuer provision retention limit".into());
         }
         has_reserved_room(&tx, &self.dir, self.quota, requested.reserve)?;
-        provision_physical_reserve(self, &tx, requested.reserve)?;
+        provision_physical_reserve(self, &tx, requested.reserve, !was_active)?;
         tx.commit().map_err(err)?;
-        self.issuer_reserve_ok = true;
         Ok(())
     }
 
@@ -787,9 +784,7 @@ impl Ledger {
                 ordinal,
             } => (request_digest, ordinal),
         };
-        if !self.issuer_reserve_ok {
-            return Err("issuer raw reserve unavailable; new commits refused".into());
-        }
+        verify_reserve(&tx, &self.owner_dir)?;
         if ordinal > u64::from(scope.row_limit)
             || request.canonical_record.len() as u64
                 > scope.byte_limit.saturating_sub(scope.used_bytes)

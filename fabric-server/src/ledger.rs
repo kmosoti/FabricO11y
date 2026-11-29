@@ -41,7 +41,6 @@ pub struct Ledger {
     engine: Option<crate::engine::Greptime>,
     pub authority: String,
     owner_dir: OwnedFd,
-    issuer_reserve_ok: bool,
     _lock: ExclusiveLock,
 }
 fn err(e: impl std::fmt::Display) -> String {
@@ -311,7 +310,6 @@ CREATE INDEX IF NOT EXISTS pending_records ON records(id) WHERE published=0;").m
                 id
             }
         };
-        let issuer_reserve_ok = crate::ledger::issuer::verify_persisted_reserve(&conn, &owner_dir)?;
         for (name, descriptor) in [
             (observation::REGISTRY, observation::DESCRIPTOR),
             (observation::REGISTRY_V3, observation::DESCRIPTOR_V3),
@@ -398,7 +396,6 @@ CREATE INDEX IF NOT EXISTS pending_records ON records(id) WHERE published=0;").m
             engine,
             authority,
             owner_dir,
-            issuer_reserve_ok,
             _lock: lock,
         };
         if let Some(engine) = &ledger.engine {

@@ -7,7 +7,7 @@ use std::{
     collections::BTreeMap,
     fs,
     net::{TcpListener, TcpStream},
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     sync::{Arc, Barrier, mpsc},
     thread,
     time::{Duration, Instant},
@@ -2687,13 +2687,59 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
             if readback.receipt.command_id == id && readback.canonical_record == statement)
         );
     }
+    let reserve_path = config.storage.join("issuer-raw.reserve");
+    fs::remove_file(&reserve_path).unwrap();
+    assert!(matches!(
+        submit(&address, ROTATED, first.clone()),
+        Response::EvidenceRecordIssued { receipt } if receipt == saved
+    ));
+    assert!(matches!(
+        exchange(&address, ROTATED, &read_revision),
+        Response::IssuedEvidenceRecord { readback } if readback.receipt == saved
+    ));
     let full = command("full", 6, &revision("full", BTreeSet::new()));
     assert!(
-        matches!(submit(&address, ROTATED, full), Response::Error { error } if error == "issuer scope capacity exhausted")
+        matches!(submit(&address, ROTATED, full), Response::Error { error } if error == "issuer raw reserve unavailable; new commits refused")
     );
+    fs::write(&reserve_path, b"replacement reserve").unwrap();
+    let replacement_inode = fs::symlink_metadata(&reserve_path).unwrap().ino();
+    let replacement_commit = command("replacement", 6, &revision("replacement", BTreeSet::new()));
+    assert!(matches!(
+        submit(&address, ROTATED, replacement_commit),
+        Response::Error { error } if error == "issuer raw reserve unavailable; new commits refused"
+    ));
     stop.store(true, Ordering::SeqCst);
     task.join().unwrap();
     drop(ledger);
+
+    let (address, stop, ledger, task) = start_issuer(&profile);
+    assert_eq!(
+        fs::symlink_metadata(&reserve_path).unwrap().ino(),
+        replacement_inode,
+        "ordinary reopen must not replace or recreate reserve"
+    );
+    assert_eq!(fs::read(&reserve_path).unwrap(), b"replacement reserve");
+    assert!(matches!(
+        submit(&address, ROTATED, first),
+        Response::EvidenceRecordIssued { receipt } if receipt == saved
+    ));
+    assert!(matches!(
+        exchange(&address, ROTATED, &read_revision),
+        Response::IssuedEvidenceRecord { readback } if readback.receipt == saved
+    ));
+    stop.store(true, Ordering::SeqCst);
+    task.join().unwrap();
+    drop(ledger);
+}
+
+#[test]
+fn ordinary_raw_ledger_opens_without_issuer_reserve() {
+    let scratch = std::env::var_os("TMPDIR").map(PathBuf::from).unwrap();
+    let root = tempfile::tempdir_in(scratch).unwrap();
+    let config = config(root.path());
+    let reserve_path = config.storage.join("issuer-raw.reserve");
+    let _server = Server::open(config).unwrap();
+    assert!(!reserve_path.exists());
 }
 
 #[test]
