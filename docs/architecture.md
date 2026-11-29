@@ -257,6 +257,26 @@ replay and older time or frontier are rejected before mutation. These are
 caller-supplied claims, not event-time watermarks, custody or authorization.
 Scheduling, configuration, durable state and notification remain separate.
 
+### Opt-in alert inbox polling
+
+`Server::open_with_alert_inbox` accepts one already-open journal owner shared
+with its in-process producer, and explicit alert-only credentials bound to
+principals and that provision. The ordinary `Server::open` does not enable
+polling. A page freezes the event frontier; work state is sampled per page.
+A nonblocking owner lock refuses contention. Cursors are authenticated with a
+server-only, process-lifetime key, expire after five minutes, and cannot be
+resumed after server restart. Consumers must start a new bounded poll and use
+stable event IDs for reconciliation. This interface does not provide a
+multi-process journal reader or a durable reconnect watermark.
+
+```mermaid
+flowchart LR
+    Consumer[Alert reader] -->|dedicated credential and page request| Server[Opt-in canonical server]
+    Producer[In-process producer] --> Owner[Shared journal owner]
+    Server -->|nonblocking bounded read| Owner
+    Owner --> Journal[(Alert journal)]
+```
+
 ### Local alert journal
 
 The explicitly opened `fabric_server::alert_journal::AlertJournal` provisions

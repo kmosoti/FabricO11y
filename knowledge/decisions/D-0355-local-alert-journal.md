@@ -22,3 +22,9 @@ Read history in bounded local pages. Keep the first read version fixed through
 appends and reopening, and check persisted evaluation and receipt consistency
 before returning entries. The local position belongs with the original journal
 and does not carry authentication.
+
+The optional canonical inbox adapter shares the single already-open journal
+owner within a process. Dedicated credentials bind a principal to the
+provision; session-lifetime signed cursors freeze the event frontier and are
+invalid after restart. This does not establish multi-process collection or a
+durable resume contract.

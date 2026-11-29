@@ -317,6 +317,11 @@ pub enum Request {
     PlanPage {
         request: PlanPageRequest,
     },
+    AlertInboxPage {
+        version: u32,
+        limit: u32,
+        cursor: Option<String>,
+    },
     RevokePlanCursors {
         scope: PlanScope,
     },
@@ -390,6 +395,12 @@ pub enum Response {
     },
     PlanCursorFailure {
         reason: PlanCursorFailure,
+    },
+    AlertInboxPage {
+        version: u32,
+        through: u64,
+        entries: Vec<serde_json::Value>,
+        next_cursor: Option<String>,
     },
     PlanCursorsRevoked,
     PlanSubscribed {

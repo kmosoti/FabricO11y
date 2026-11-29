@@ -3,6 +3,7 @@ use admission_kernel::telemetry::{elastic_can_admit, elastic_lease_return};
 
 #[cfg(test)]
 mod acceptance_tests;
+pub mod alert_inbox;
 pub mod alert_journal;
 pub mod engine;
 mod handshake;
@@ -125,6 +126,7 @@ struct Auth {
     nodes: BTreeMap<String, String>,
     writers: BTreeMap<String, String>,
     writer_bindings: BTreeMap<String, handshake::WriterBinding>,
+    alerts: BTreeMap<String, (String, String)>,
 }
 struct QuerySlot {
     active: bool,
@@ -154,6 +156,7 @@ struct ReadState {
     engine: Option<engine::Greptime>,
     telemetry: Option<ServerTelemetry>,
     plan_hints: Mutex<plan_cursor::Hints>,
+    alert_inbox: Option<alert_inbox::Runtime>,
 }
 pub struct Server {
     listener: TcpListener,
@@ -316,6 +319,7 @@ impl Server {
             nodes,
             writers,
             writer_bindings,
+            alerts: BTreeMap::new(),
         };
         let telemetry = ServerTelemetry::from_env(&auth).unwrap_or_else(|error| {
             eprintln!("fabric-server: self-telemetry disabled: {error}");
@@ -341,6 +345,7 @@ impl Server {
                 engine: state.engine(),
                 telemetry,
                 plan_hints: Mutex::new(plan_cursor::Hints::default()),
+                alert_inbox: None,
             })
         };
         let listener = TcpListener::bind(address).map_err(|e| e.to_string())?;
@@ -355,6 +360,59 @@ impl Server {
             projection_error: Arc::new(Mutex::new(None)),
             reads,
         })
+    }
+    /// Enable a single in-process journal owner and dedicated alert-only grants.
+    pub fn open_with_alert_inbox(
+        config: Config,
+        inbox: alert_inbox::AlertInboxConfig,
+    ) -> Result<Self, String> {
+        let mut server = Self::open(config)?;
+        let valid = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+        };
+        if !valid(&inbox.provision_id) || inbox.grants.is_empty() || inbox.grants.len() > 16 {
+            return Err("invalid alert inbox grants".into());
+        }
+        {
+            let journal = inbox.journal.try_lock().map_err(|_| "alert inbox busy")?;
+            if journal.provision().authority != server.reads.authority {
+                return Err("alert inbox authority mismatch".into());
+            }
+        }
+        let auth = Arc::get_mut(&mut server.auth).ok_or("alert auth shared")?;
+        if 1 + auth.nodes.len() + auth.writers.len() + inbox.grants.len()
+            > canonical::MAX_SERVER_PROOFS
+        {
+            return Err("server credential proof limit exceeded".into());
+        }
+        for grant in &inbox.grants {
+            if !valid(&grant.principal)
+                || grant.provision_id != inbox.provision_id
+                || auth.alerts.contains_key(&grant.principal)
+            {
+                return Err("invalid alert inbox grant".into());
+            }
+            let token = secret(&grant.credential_file)?;
+            if matches(&auth.reader, &token)
+                || auth
+                    .nodes
+                    .values()
+                    .chain(auth.writers.values())
+                    .any(|s| matches(s, &token))
+                || auth.alerts.values().any(|(_, s)| matches(s, &token))
+            {
+                return Err("credentials must have disjoint grants".into());
+            }
+            auth.alerts
+                .insert(grant.principal.clone(), (grant.provision_id.clone(), token));
+        }
+        Arc::get_mut(&mut server.reads)
+            .ok_or("alert reads shared")?
+            .alert_inbox = Some(alert_inbox::Runtime::new(inbox)?);
+        Ok(server)
     }
     pub fn address(&self) -> String {
         self.listener
@@ -499,6 +557,7 @@ impl Server {
             nodes: self.auth.nodes.clone(),
             writers: self.auth.writers.clone(),
             writer_bindings: self.auth.writer_bindings.clone(),
+            alerts: self.auth.alerts.clone(),
             authority: self.reads.authority.clone(),
         });
         let preauth_limit = (connection_limit * 4).clamp(16, 128);
@@ -1114,6 +1173,10 @@ fn handle(
     let reader = grant.is_reader();
     let node = grant.node();
     let writer = grant.writer();
+    let alert = grant.alert();
+    if alert.is_some() && !matches!(&request, Request::AlertInboxPage { .. }) {
+        return Err("alert credential required for inbox only".into());
+    }
     if writer.is_some()
         && !matches!(
             &request,
@@ -1150,6 +1213,25 @@ fn handle(
         .as_ref()
         .and_then(|telemetry| telemetry.measure(&request, node, reader, auth));
     match request {
+        Request::AlertInboxPage {
+            version,
+            limit,
+            cursor,
+        } => {
+            let (principal, provision) = alert.ok_or("alert credential required")?;
+            reads
+                .alert_inbox
+                .as_ref()
+                .ok_or("alert inbox disabled")?
+                .page(
+                    grant.authority(),
+                    principal,
+                    provision,
+                    version,
+                    limit,
+                    cursor,
+                )
+        }
         Request::AcceptPlan { body } => {
             let writer = writer.ok_or("decision writer credential required")?;
             observation::check_json_depth(
@@ -1708,6 +1790,7 @@ mod receipt_tests {
             nodes: server.auth.nodes.clone(),
             writers: server.auth.writers.clone(),
             writer_bindings: server.auth.writer_bindings.clone(),
+            alerts: server.auth.alerts.clone(),
             authority: server.reads.authority.clone(),
         };
         let secret = if credential == "reader" {

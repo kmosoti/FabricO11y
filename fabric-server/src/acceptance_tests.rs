@@ -1389,3 +1389,179 @@ fn canonical_admission_overload_refuses_without_advancing_custody() {
     running.stop.store(true, Ordering::Release);
     running.task.join().unwrap();
 }
+
+#[test]
+fn alert_inbox_native_cursor_is_scoped_and_freezes_frontier() {
+    use crate::alert_inbox::{AlertInboxConfig, AlertReaderGrant};
+    use crate::alert_journal::{AlertJournal, Provision};
+    use fabric_alert::{Direction, Evaluation, Rule, Sample};
+    let root = tempfile::tempdir_in(std::env::var_os("TMPDIR").expect("disk TMPDIR")).unwrap();
+    let config = config(root.path());
+    let initial = Server::open(config.clone()).unwrap();
+    let authority = initial.reads.authority.clone();
+    drop(initial);
+    let provision = Provision {
+        version: 1,
+        authority: authority.clone(),
+        scope: "alerts".into(),
+        capacity: 8,
+        rule: Rule {
+            rule_id: [1; 16],
+            instance_id: [2; 16],
+            revision: 1,
+            profile: [3; 32],
+            source: [4; 32],
+            direction: Direction::Above,
+            trigger: 10,
+            recovery: 5,
+            firing_hold: 2,
+            recovery_hold: 2,
+        },
+    };
+    let path = root.path().join("alert-journal");
+    let journal = Arc::new(Mutex::new(
+        AlertJournal::open(&path, provision.clone()).unwrap(),
+    ));
+    let input = |n| Evaluation {
+        profile: [3; 32],
+        source: [4; 32],
+        frontier: n,
+        time: n,
+        sample: Sample::Covered {
+            value: 11,
+            evidence: [5; 32],
+            coverage_start: 0,
+            coverage_end: n,
+        },
+    };
+    for n in 0..2 {
+        journal
+            .lock()
+            .unwrap()
+            .apply(&authority, "alerts", &format!("event-{n}"), n, input(n + 1))
+            .unwrap();
+    }
+    let grant = |principal: &str, credential: &str| {
+        let file = root.path().join(principal);
+        fs::write(&file, credential).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        AlertReaderGrant {
+            principal: principal.into(),
+            provision_id: "journal-1".into(),
+            credential_file: file,
+        }
+    };
+    let grants = vec![
+        grant("alice", "alice-alert-secret-for-test"),
+        grant("bob", "bob-alert-secret-for-test"),
+    ];
+    let server = Server::open_with_alert_inbox(
+        config.clone(),
+        AlertInboxConfig {
+            provision_id: "journal-1".into(),
+            journal: journal.clone(),
+            grants: grants.clone(),
+        },
+    )
+    .unwrap();
+    let address = server.address();
+    let stop = server.stop_handle();
+    let task = thread::spawn(move || server.serve().unwrap());
+    let request = |cursor| Request::AlertInboxPage {
+        version: 1,
+        limit: 1,
+        cursor,
+    };
+    let (first_id, cursor) = match exchange(&address, "alice-alert-secret-for-test", &request(None))
+    {
+        Response::AlertInboxPage {
+            through: 2,
+            entries,
+            next_cursor: Some(cursor),
+            ..
+        } => (
+            entries[0]["event"]["receipt"]["event_id"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            cursor,
+        ),
+        other => panic!("unexpected {other:?}"),
+    };
+    journal
+        .lock()
+        .unwrap()
+        .apply(&authority, "alerts", "event-2", 2, input(3))
+        .unwrap();
+    for credential in [READER, NODE, WRITER, "bob-alert-secret-for-test"] {
+        assert!(matches!(
+            exchange(&address, credential, &request(Some(cursor.clone()))),
+            Response::Error { .. }
+        ));
+    }
+    let mut tampered = cursor.clone();
+    tampered.push('0');
+    assert!(matches!(
+        exchange(
+            &address,
+            "alice-alert-secret-for-test",
+            &request(Some(tampered))
+        ),
+        Response::Error { .. }
+    ));
+    assert!(matches!(
+        exchange(&address, "alice-alert-secret-for-test", &Request::Progress),
+        Response::Error { .. }
+    ));
+    let second_id = match exchange(
+        &address,
+        "alice-alert-secret-for-test",
+        &request(Some(cursor.clone())),
+    ) {
+        Response::AlertInboxPage {
+            through: 2,
+            entries,
+            next_cursor: None,
+            ..
+        } => entries[0]["event"]["receipt"]["event_id"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_ne!(first_id, second_id);
+    stop.store(true, Ordering::SeqCst);
+    task.join().unwrap();
+    drop(journal);
+    let journal = Arc::new(Mutex::new(AlertJournal::open(&path, provision).unwrap()));
+    let local = journal
+        .lock()
+        .unwrap()
+        .read_inbox_page(&authority, "alerts", None, 4)
+        .unwrap();
+    assert_eq!(local.through, 3);
+    assert_eq!(local.entries[0].event.receipt.event_id, first_id);
+    assert_eq!(local.entries[1].event.receipt.event_id, second_id);
+    let server = Server::open_with_alert_inbox(
+        config,
+        AlertInboxConfig {
+            provision_id: "journal-1".into(),
+            journal,
+            grants,
+        },
+    )
+    .unwrap();
+    let address = server.address();
+    let stop = server.stop_handle();
+    let task = thread::spawn(move || server.serve().unwrap());
+    assert!(matches!(
+        exchange(
+            &address,
+            "alice-alert-secret-for-test",
+            &request(Some(cursor))
+        ),
+        Response::Error { .. }
+    ));
+    stop.store(true, Ordering::SeqCst);
+    task.join().unwrap();
+}
