@@ -323,18 +323,19 @@ fn validate_created_file(
 }
 
 /// Verify that the expected reserve still names the original physically
-/// allocated, private file. This check never creates or repairs the path.
+/// allocated, private file. This check never creates or repairs the path, and
+/// returns an open descriptor so callers can retain the inode while committing.
 pub(crate) fn verify(
     directory: BorrowedFd<'_>,
     database: BorrowedFd<'_>,
     identity: &Identity,
-) -> Result<(), Error> {
+) -> Result<File, Error> {
     let owner = validate_owner_directory(directory)?;
     validate_database_device(database, owner.st_dev)?;
     let fd = open_reserve(directory, false)?;
     let mut file = File::from(fd);
     validate_reserve_file(&mut file, owner.st_dev, identity)?;
-    Ok(())
+    Ok(file)
 }
 
 /// Release the entire reserve file before the raw SQLite transaction. The
@@ -587,8 +588,9 @@ mod tests {
                     capacity_bytes: 4096,
                     generation: [1; 16],
                 },
-            ),
-            Err(Error::Invalid("reserve path is a symlink"))
+            )
+            .unwrap_err(),
+            Error::Invalid("reserve path is a symlink")
         );
         assert_eq!(stdfs::read(&victim).unwrap(), b"preserve");
     }
@@ -601,11 +603,28 @@ mod tests {
         let id = allocate(dir.as_fd(), db.as_fd(), 4096, [2; 16], 0).unwrap();
         stdfs::hard_link(reserve_path(root.path()), root.path().join("alias")).unwrap();
         assert_eq!(
-            verify(dir.as_fd(), db.as_fd(), &id),
-            Err(Error::Invalid(
+            verify(dir.as_fd(), db.as_fd(), &id).unwrap_err(),
+            Error::Invalid(
                 "reserve owner, link count, identity, size, device, or allocation mismatch"
-            ))
+            )
         );
+    }
+
+    #[test]
+    fn verified_reserve_descriptor_keeps_unlinked_inode_open() {
+        let root = root();
+        let dir = open_dir(root.path());
+        let db = database(root.path());
+        let id = allocate(dir.as_fd(), db.as_fd(), 4096, [4; 16], 0).unwrap();
+        let verified = verify(dir.as_fd(), db.as_fd(), &id).unwrap();
+        let before = fs::fstat(&verified).unwrap();
+        assert_eq!(before.st_ino, id.inode);
+        fs::unlinkat(dir.as_fd(), FILE_NAME, AtFlags::empty()).unwrap();
+        let after = fs::fstat(&verified).unwrap();
+        assert_eq!(after.st_ino, id.inode);
+        assert_eq!(after.st_nlink, 0);
+        assert!(after.st_blocks >= before.st_blocks);
+        assert_eq!(after.st_size, before.st_size);
     }
 
     #[test]

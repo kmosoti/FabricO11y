@@ -166,7 +166,10 @@ fn activation(tx: &Transaction<'_>) -> Result<Option<Activation>, String> {
     .map_err(err)
 }
 
-fn verify_reserve(tx: &Transaction<'_>, directory: &std::os::fd::OwnedFd) -> Result<(), String> {
+fn verify_reserve(
+    tx: &Transaction<'_>,
+    directory: &std::os::fd::OwnedFd,
+) -> Result<std::fs::File, String> {
     let Some(active) = activation(tx)? else {
         return Err("issuer raw reserve unavailable; new commits refused".into());
     };
@@ -784,7 +787,7 @@ impl Ledger {
                 ordinal,
             } => (request_digest, ordinal),
         };
-        verify_reserve(&tx, &self.owner_dir)?;
+        let reserve_guard = verify_reserve(&tx, &self.owner_dir)?;
         if ordinal > u64::from(scope.row_limit)
             || request.canonical_record.len() as u64
                 > scope.byte_limit.saturating_sub(scope.used_bytes)
@@ -848,6 +851,7 @@ impl Ledger {
         }
         has_reserved_room(&tx, &self.dir, self.quota, active.reserve)?;
         tx.commit().map_err(issuer_write_error)?;
+        drop(reserve_guard);
         Ok(receipt)
     }
 
