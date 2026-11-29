@@ -1779,15 +1779,16 @@ fn alert_inbox_native_cursor_is_scoped_and_freezes_frontier() {
 
 /// Guard supplies exact reviewed binaries; default workspace tests remain offline.
 #[test]
+#[ignore = "requires selected exact CLI and server executables in a collected unit"]
 fn alert_inbox_real_serve_config_and_cli_process() {
     use crate::alert_journal::{AlertJournal, Provision};
     use fabric_alert::{Direction, Evaluation, Rule, Sample};
-    use std::process::{Child, Command, Stdio};
+    use std::{
+        io::Read as _,
+        process::{Child, Command, Stdio},
+    };
     let server_bin = std::env::var_os("FABRIC_ALERT_INBOX_SERVER_TEST_BIN");
     let cli_bin = std::env::var_os("FABRIC_ALERT_INBOX_CLI_TEST_BIN");
-    if server_bin.is_none() && cli_bin.is_none() {
-        return;
-    }
     let server_bin = PathBuf::from(server_bin.expect("both exact test binaries required"));
     let cli_bin = PathBuf::from(cli_bin.expect("both exact test binaries required"));
     for path in [&server_bin, &cli_bin] {
@@ -1918,7 +1919,7 @@ fn alert_inbox_real_serve_config_and_cli_process() {
         )
     };
     let config_path = root.path().join("server.toml");
-    let launch = |config_path: &Path| -> Guard {
+    let launch = |config_path: &Path, stderr| -> Guard {
         Guard(
             Command::new(&server_bin)
                 .env_clear()
@@ -1927,7 +1928,7 @@ fn alert_inbox_real_serve_config_and_cli_process() {
                 .arg(config_path)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(stderr)
                 .spawn()
                 .unwrap(),
         )
@@ -1953,7 +1954,7 @@ fn alert_inbox_real_serve_config_and_cli_process() {
     };
     // The omitted profile retains the ordinary listener and grants no alert credential.
     fs::write(&config_path, &common).unwrap();
-    let mut normal = launch(&config_path);
+    let mut normal = launch(&config_path, Stdio::null());
     assert!(matches!(
         wait_ready(&mut normal, READER, &Request::Progress),
         Response::Progress { .. }
@@ -1969,7 +1970,7 @@ fn alert_inbox_real_serve_config_and_cli_process() {
     );
     drop(normal);
     fs::write(&config_path, format!("{common}{}", inbox(&journal_path))).unwrap();
-    let mut serving = launch(&config_path);
+    let mut serving = launch(&config_path, Stdio::null());
     assert!(
         matches!(wait_ready(&mut serving, ALERT_SECRET, &Request::AlertInboxPageBound { limit: 1 }),
         Response::AlertInboxPageBound { authority: ref found_authority, ref provision, ref entries, .. } if found_authority == &authority && provision == "journal-1" && entries.len() == 1)
@@ -2036,8 +2037,18 @@ fn alert_inbox_real_serve_config_and_cli_process() {
         ),
     );
     fs::write(&config_path, format!("{empty_common}{}", inbox(&empty))).unwrap();
-    let mut refused = launch(&config_path);
+    let mut refused = launch(&config_path, Stdio::piped());
     assert!(!wait_exit(&mut refused.0, Duration::from_secs(10)).success());
+    let mut stderr = String::new();
+    refused
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .take(512)
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert_eq!(stderr.trim(), "alert journal unavailable");
     assert_eq!(fs::metadata(&empty_db).unwrap().len(), 0);
     assert!(
         TcpListener::bind(&refused_address).is_ok(),
