@@ -3656,3 +3656,281 @@ fn drop_reply(address: &str, credential: &str, request: &Request) -> Response {
         proxy.join().unwrap()
     })
 }
+
+/// Run only inside the explicitly created, private bounded FUSE fixture.
+#[test]
+#[ignore = "requires guarded private bounded filesystem mount"]
+fn issuer_bounded_filesystem_full_preserves_receipt() {
+    use crate::issuer_config::{IssuerPrincipal, IssuerProvision, IssuerScope};
+    use fabric_corpus::{Kind, RevisionBody, SourceClaim};
+    use fabric_evidence::issuer::{ReadRecord, RecordKind, Request as Issue, RetainedSource};
+    use std::{collections::BTreeSet, io::Write, os::unix::fs::MetadataExt};
+    const ISSUER: &str = "bounded-fixture-issuer-secret";
+    let mount = PathBuf::from(
+        std::env::var_os("FABRIC_ISSUER_BOUNDED_MOUNT").expect("explicit private mount required"),
+    );
+    let resolved = mount.canonicalize().expect("mount must exist");
+    assert_eq!(mount, resolved, "mount must be canonical and not a symlink");
+    let parent = mount.parent().expect("mount parent");
+    let parent_name = parent
+        .file_name()
+        .and_then(|s| s.to_str())
+        .expect("fixture name");
+    assert_eq!(parent.parent(), Some(Path::new("/data/tmp")));
+    assert!(
+        parent_name.starts_with("issuer-fs-preflight.")
+            && parent_name.len() > "issuer-fs-preflight.".len()
+    );
+    assert_eq!(mount.file_name().unwrap(), "mount");
+    let uid = rustix::process::getuid().as_raw();
+    let meta = fs::symlink_metadata(parent).unwrap();
+    assert!(
+        meta.is_dir()
+            && !meta.file_type().is_symlink()
+            && meta.uid() == uid
+            && meta.mode() & 0o077 == 0
+    );
+    assert_eq!(fs::symlink_metadata(&mount).unwrap().uid(), uid);
+    let image = parent.join("fs.img");
+    let meta = fs::symlink_metadata(&image).unwrap();
+    assert!(meta.is_file() && !meta.file_type().is_symlink() && meta.uid() == uid);
+    assert_eq!(meta.len(), 64 * 1024 * 1024);
+    assert!(meta.blocks() * 512 >= meta.len());
+    let mount_str = mount.to_str().unwrap();
+    let image_str = image.to_str().unwrap();
+    assert!(
+        !mount_str.chars().any(|c| c.is_whitespace() || c == '\\')
+            && !image_str.chars().any(|c| c.is_whitespace() || c == '\\')
+    );
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap();
+    let matching = mountinfo
+        .lines()
+        .filter(|line| {
+            let Some((left, right)) = line.split_once(" - ") else {
+                return false;
+            };
+            let path = left.split_whitespace().nth(4);
+            let mut fields = right.split_whitespace();
+            path == Some(mount_str)
+                && fields.next() == Some("fuse.ext4")
+                && fields.next() == Some(image_str)
+        })
+        .count();
+    assert_eq!(matching, 1, "must be exact private FUSE image mount");
+    let initial_fs = rustix::fs::statvfs(&mount).unwrap();
+    let block = initial_fs.f_frsize.max(initial_fs.f_bsize);
+    assert!(initial_fs.f_blocks.saturating_mul(block) <= 64 * 1024 * 1024);
+    assert!(initial_fs.f_bavail.saturating_mul(block) >= 8 * 1024 * 1024);
+    let root = tempfile::Builder::new()
+        .prefix("issuer-native-")
+        .tempdir_in(&mount)
+        .unwrap()
+        .keep();
+    println!(
+        "fixture_path={} initial_free={}",
+        root.display(),
+        initial_fs.f_bavail * block
+    );
+    let mut config = config(&root);
+    config.quota_bytes = 512 * 1024 * 1024;
+    let credential = root.join("issuer");
+    fs::write(&credential, ISSUER).unwrap();
+    fs::set_permissions(&credential, fs::Permissions::from_mode(0o600)).unwrap();
+    let profile = IssuerProvision {
+        restore_epoch: 1,
+        policy_sha256: [0x38; 32],
+        physical_reserve_bytes: 1 << 20,
+        aggregate_bytes: 1 << 20,
+        rosters: vec![],
+        scopes: vec![IssuerScope {
+            name: "research".into(),
+            allowed_origin: "origin".into(),
+            max_bytes: 1 << 19,
+            max_rows: 8,
+            principals: vec![IssuerPrincipal {
+                name: "reviewer".into(),
+                credential_generation: 1,
+                credential_file: credential,
+                can_submit_corpus: true,
+                can_freeze_snapshot: false,
+                can_seal_review: false,
+                can_accept_review: false,
+                review_author: None,
+                disclose_receipts: true,
+            }],
+        }],
+    };
+    let start = || {
+        let server =
+            Server::open_with_issuer(config.clone(), profile.clone()).expect("issuer server open");
+        let address = server.address();
+        let stop = server.stop_handle();
+        let ledger = server.ledger.clone();
+        let task = thread::spawn(move || server.serve());
+        (address, stop, ledger, task)
+    };
+    let (address, stop, ledger, task) = start();
+    let authority = match exchange(&address, READER, &Request::Progress) {
+        Response::Progress { authority, .. } => authority,
+        _ => panic!("progress refused"),
+    };
+    let source = proposal(1, 'f');
+    let source_sha256: [u8; 32] = Sha256::digest(source.as_bytes()).into();
+    assert!(matches!(
+        exchange(
+            &address,
+            NODE,
+            &Request::Ingest {
+                origin: "origin".into(),
+                records: vec![ForwardRecord {
+                    source_id: 1,
+                    raw: source
+                }]
+            }
+        ),
+        Response::Committed { through: 1, .. }
+    ));
+    let body = |text: &str, parents| RevisionBody {
+        object_id: "investigation".into(),
+        kind: Kind::Observation,
+        text: text.into(),
+        parents,
+        sources: vec![SourceClaim::Captured {
+            capture_id: "origin:1".into(),
+            artifact_sha256: source_sha256,
+            locator: "fabric:origin/1".into(),
+            parser: "canonical-json-v3".into(),
+        }],
+        extensions: BTreeMap::new(),
+    };
+    let command = |id: &str, frontier, body: &RevisionBody| Issue {
+        kind: RecordKind::Revision,
+        receiver: authority.clone(),
+        scope: "research".into(),
+        restore_epoch: 1,
+        command_id: id.into(),
+        expected_frontier: frontier,
+        canonical_record: body.canonical_bytes().unwrap(),
+        source: RetainedSource {
+            origin: "origin".into(),
+            source_id: 1,
+            sha256: source_sha256,
+        },
+    };
+    let first_body = body("initial", BTreeSet::new());
+    let first = command("initial", 0, &first_body);
+    let submit = |address: &str, request: Issue| {
+        exchange(address, ISSUER, &Request::IssueEvidenceRecord { request })
+    };
+    let saved = match submit(&address, first.clone()) {
+        Response::EvidenceRecordIssued { receipt } => receipt,
+        _ => panic!("initial issuance refused"),
+    };
+    assert_eq!(saved.ordinal, 1);
+    let next = command(
+        "after-full",
+        1,
+        &body(
+            &"x".repeat(32 * 1024),
+            BTreeSet::from([saved.record_sha256]),
+        ),
+    );
+    assert!(next.canonical_record.len() < fabric_evidence::issuer::MAX_RECORD_BYTES);
+    let stats = ledger.lock().unwrap().test_issuer_storage_stats();
+    println!(
+        "sqlite_pre_full page_count={} max_page_count={} freelist={} page_size={} frontier={} used={}",
+        stats.0, stats.1, stats.2, stats.3, stats.4, stats.5
+    );
+    assert_eq!(stats.4, 1);
+    assert!(stats.1 > stats.0 + 128 && stats.2 * stats.3 < next.canonical_record.len() as u64);
+    assert!(stats.5 + next.canonical_record.len() as u64 + 4096 < profile.scopes[0].max_bytes);
+    let filler = root.join("filler.bin");
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&filler)
+        .unwrap();
+    let chunk = [0xa5u8; 65536];
+    let mut written = 0u64;
+    let enospc = loop {
+        assert!(
+            written <= 64 * 1024 * 1024,
+            "no physical ENOSPC within bound"
+        );
+        match file.write(&chunk) {
+            Ok(0) => panic!("zero-length filler write"),
+            Ok(n) => written += n as u64,
+            Err(e) if e.raw_os_error() == Some(28) => break e,
+            Err(e) => panic!("unexpected filler error: {e}"),
+        }
+    };
+    let sync_result = file.sync_all();
+    let filler_metadata = file.metadata().unwrap();
+    println!(
+        "filler_enospc={} written={} allocated={} sync={:?}",
+        enospc.raw_os_error().unwrap(),
+        written,
+        filler_metadata.blocks() * 512,
+        sync_result.as_ref().err().and_then(|e| e.raw_os_error())
+    );
+    drop(file);
+    let full_fs = rustix::fs::statvfs(&mount).unwrap();
+    println!("filesystem_full_available={}", full_fs.f_bavail * block);
+    assert_eq!(full_fs.f_bavail, 0);
+    assert!(filler_metadata.blocks() * 512 > 0);
+    let before = ledger::issuer_sqlite_full_count();
+    let failure = submit(&address, next.clone());
+    let after = ledger::issuer_sqlite_full_count();
+    println!("issuer_sqlite_full_counter_before={before} after={after}");
+    assert!(
+        matches!(failure, Response::Error { .. }) && after == before + 1,
+        "issuer did not report SQLite FULL at its write boundary"
+    );
+    let read = Request::ReadIssuedEvidenceRecord {
+        request: ReadRecord {
+            kind: RecordKind::Revision,
+            ordinal: saved.ordinal,
+            receiver: authority.clone(),
+            scope: "research".into(),
+            restore_epoch: 1,
+            record_sha256: saved.record_sha256,
+        },
+    };
+    assert!(
+        matches!(exchange(&address, ISSUER, &read), Response::IssuedEvidenceRecord { readback } if readback.receipt == saved)
+    );
+    assert!(
+        matches!(submit(&address, first.clone()), Response::EvidenceRecordIssued { receipt } if receipt == saved)
+    );
+    let after_full = ledger.lock().unwrap().test_issuer_storage_stats();
+    assert_eq!((after_full.4, after_full.5), (1, stats.5));
+    assert_eq!(ledger.lock().unwrap().test_issuer_failed_command_count(), 0);
+    stop.store(true, Ordering::SeqCst);
+    task.join().unwrap().unwrap();
+    drop(ledger);
+    println!("reopen_with_filler_retained=starting");
+    let (address, stop, ledger, task) = start();
+    assert!(
+        matches!(exchange(&address, ISSUER, &read), Response::IssuedEvidenceRecord { readback } if readback.receipt == saved)
+    );
+    assert!(
+        matches!(submit(&address, first), Response::EvidenceRecordIssued { receipt } if receipt == saved)
+    );
+    assert_eq!(ledger.lock().unwrap().test_issuer_storage_stats().4, 1);
+    assert_eq!(ledger.lock().unwrap().test_issuer_failed_command_count(), 0);
+    fs::remove_file(&filler).unwrap();
+    let released = rustix::fs::statvfs(&mount).unwrap();
+    println!(
+        "after_filler_removal_available={}",
+        released.f_bavail * block
+    );
+    assert!(released.f_bavail > 0);
+    assert!(
+        matches!(submit(&address, next), Response::EvidenceRecordIssued { receipt } if receipt.ordinal == 2)
+    );
+    stop.store(true, Ordering::SeqCst);
+    task.join().unwrap().unwrap();
+    drop(ledger);
+    fs::remove_dir_all(&root).unwrap();
+    println!("issuer_full_receipt_reopen_retry=passed");
+}

@@ -17,6 +17,25 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
+#[cfg(test)]
+static ISSUER_SQLITE_FULL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(not(test))]
+use super::err as issuer_write_error;
+
+#[cfg(test)]
+fn issuer_write_error(error: rusqlite::Error) -> String {
+    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
+        ISSUER_SQLITE_FULL.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    err(error)
+}
+
+#[cfg(test)]
+pub(crate) fn issuer_sqlite_full_count() -> usize {
+    ISSUER_SQLITE_FULL.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 const MAX_PARENTS: usize = 64;
 const MAX_PERSISTED_PRINCIPALS: u64 = 128;
 const MAX_PERSISTED_SCOPES: u64 = 16;
@@ -583,7 +602,7 @@ impl Ledger {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(err)?;
+            .map_err(issuer_write_error)?;
         let active = activation(&tx)?
             .filter(|a| a.epoch == peer.restore_epoch)
             .ok_or("issuer request denied")?;
@@ -699,16 +718,16 @@ impl Ledger {
                 payload
             ],
         )
-        .map_err(err)?;
+        .map_err(issuer_write_error)?;
         let updated = tx.execute(
             "UPDATE issuer_scope SET frontier=?1,used_bytes=used_bytes+?2 WHERE epoch=?3 AND name=?4 AND frontier=?5",
             params![ordinal, used, active.epoch, peer.scope, scope.frontier],
-        ).map_err(err)?;
+        ).map_err(issuer_write_error)?;
         if updated != 1 {
             return Err("stale issuer frontier".into());
         }
         has_reserved_room(&tx, &self.dir, self.quota, active.reserve)?;
-        tx.commit().map_err(err)?;
+        tx.commit().map_err(issuer_write_error)?;
         Ok(receipt)
     }
 
