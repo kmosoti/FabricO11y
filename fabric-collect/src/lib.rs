@@ -8,6 +8,7 @@ pub mod fs_watch;
 pub mod host;
 mod host_export;
 pub mod live_cursor;
+pub mod otel_mapping;
 pub mod resource_budget;
 pub mod self_guard;
 mod socket_security;
