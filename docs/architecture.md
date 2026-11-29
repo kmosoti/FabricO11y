@@ -763,13 +763,29 @@ flowchart LR
         CollectorB --> LocalB["fabric query"]
     end
     subgraph Receiver["One Fabric Server authority"]
-        Server["Loopback receiver"] --> Ledger["Canonical ledger · per-origin custody"]
-        Ledger --> Projection["Canonical projection · per-origin visibility"]
+        Server["Loopback receiver"] -->|"foreground custody and readback"| Admission["Fair admission · FIFO · 500 ms"]
+        Admission --> Ledger["Canonical ledger · per-origin custody"]
+        Admission -->|"projector try-admission after quiet interval"| Replay["Bounded replay · 8,192 rows / 8 MiB"]
+        Ledger --> Replay
+        Replay -->|"release storage guards before apply"| Projection["Canonical projection · per-origin visibility"]
     end
     SpindleA -->|"Optional tunnel · credential A"| Server
     SpindleB -->|"Optional tunnel · credential B"| Server
     Projection -->|"Reader credential · source-fenced query"| Query["fabric-query or fabric-mcp"]
 ```
+
+In baseline SQLite mode, foreground custody and canonical readback share the
+fair admission queue and one connection. The background projector attempts a
+bounded replay only after its canonical activity generation stays unchanged
+and no foreground operation is active for one 25 ms quiet interval. It checks
+again after nonblocking admission and connection acquisition, then releases both
+storage guards before applying rows to Parquet. Sustained foreground canonical
+work can leave the analytical projection behind while canonical custody remains
+authoritative and original-byte readback continues under its existing admission
+deadline. Replay catches up when a quiet interval becomes available; this is not
+a maximum projection-lag guarantee. A foreground call that starts after the
+projector's final idle observation may wait behind the one bounded replay already
+started.
 
 ## Service self-telemetry custody
 
