@@ -7,7 +7,6 @@ use fabric::{
 };
 mod issuer;
 
-#[cfg(test)]
 #[path = "ledger/issuer_reserve.rs"]
 mod issuer_reserve;
 
@@ -17,6 +16,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::Read,
+    os::fd::OwnedFd,
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
@@ -40,6 +40,8 @@ pub struct Ledger {
     enrolled_origins: Vec<String>,
     engine: Option<crate::engine::Greptime>,
     pub authority: String,
+    owner_dir: OwnedFd,
+    issuer_reserve_ok: bool,
     _lock: ExclusiveLock,
 }
 fn err(e: impl std::fmt::Display) -> String {
@@ -232,6 +234,15 @@ impl Ledger {
         rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
             .map_err(err)?;
         let lock = ExclusiveLock(lock);
+        let owner_dir = rustix::fs::open(
+            dir,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(err)?;
         let conn = Connection::open(dir.join("canonical.sqlite")).map_err(err)?;
         conn.busy_timeout(std::time::Duration::from_millis(100))
             .map_err(err)?;
@@ -300,6 +311,7 @@ CREATE INDEX IF NOT EXISTS pending_records ON records(id) WHERE published=0;").m
                 id
             }
         };
+        let issuer_reserve_ok = crate::ledger::issuer::verify_persisted_reserve(&conn, &owner_dir)?;
         for (name, descriptor) in [
             (observation::REGISTRY, observation::DESCRIPTOR),
             (observation::REGISTRY_V3, observation::DESCRIPTOR_V3),
@@ -385,6 +397,8 @@ CREATE INDEX IF NOT EXISTS pending_records ON records(id) WHERE published=0;").m
             enrolled_origins,
             engine,
             authority,
+            owner_dir,
+            issuer_reserve_ok,
             _lock: lock,
         };
         if let Some(engine) = &ledger.engine {

@@ -11,10 +11,11 @@ use fabric_corpus::{RevisionBody, SourceClaim};
 use fabric_evidence::issuer::{
     self, Binding, Decision, Grant, Prior, Receipt, RecordKind, Request,
 };
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::os::fd::AsFd;
 use std::path::Path;
 
 #[cfg(test)]
@@ -47,7 +48,7 @@ const ROSTER_PRINCIPAL: &str = "@owner-provision";
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS issuer_activation (
     singleton INTEGER PRIMARY KEY CHECK (singleton=1),
-    schema_version INTEGER NOT NULL CHECK (schema_version=5),
+    schema_version INTEGER NOT NULL CHECK (schema_version=6),
     epoch INTEGER NOT NULL CHECK (epoch>0),
     policy BLOB NOT NULL CHECK (length(policy)=32),
     reserve_bytes INTEGER NOT NULL CHECK (reserve_bytes>0),
@@ -63,6 +64,14 @@ CREATE TABLE IF NOT EXISTS issuer_scope (
     used_bytes INTEGER NOT NULL DEFAULT 0 CHECK (used_bytes>=0),
     roster_count INTEGER NOT NULL DEFAULT 0 CHECK (roster_count BETWEEN 0 AND 32),
     PRIMARY KEY(epoch, name)
+) STRICT;
+CREATE TABLE IF NOT EXISTS issuer_reserve_identity (
+    singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+    device BLOB NOT NULL CHECK (length(device)=8),
+    inode BLOB NOT NULL CHECK (length(inode)=8),
+    file_bytes BLOB NOT NULL CHECK (length(file_bytes)=8),
+    capacity_bytes BLOB NOT NULL CHECK (length(capacity_bytes)=8),
+    generation BLOB NOT NULL CHECK (length(generation)=16)
 ) STRICT;
 CREATE TABLE IF NOT EXISTS issuer_principal (
     epoch INTEGER NOT NULL,
@@ -119,7 +128,7 @@ fn prepare_issuer_schema(tx: &Transaction<'_>) -> Result<(), String> {
     let existing: bool = tx
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN
-         ('issuer_activation','issuer_scope','issuer_principal','issuer_record','issuer_roster'))",
+         ('issuer_activation','issuer_scope','issuer_principal','issuer_record','issuer_roster','issuer_reserve_identity'))",
             [],
             |row| row.get(0),
         )
@@ -133,7 +142,7 @@ fn prepare_issuer_schema(tx: &Transaction<'_>) -> Result<(), String> {
             )
             .optional()
             .map_err(|_| "issuer schema requires reviewed migration")?;
-        if version != Some(5) {
+        if version != Some(6) {
             return Err("issuer schema requires reviewed migration".into());
         }
         return Ok(());
@@ -155,6 +164,116 @@ fn activation(tx: &Transaction<'_>) -> Result<Option<Activation>, String> {
     )
     .optional()
     .map_err(err)
+}
+
+pub(super) fn verify_persisted_reserve(
+    conn: &Connection,
+    directory: &std::os::fd::OwnedFd,
+) -> Result<bool, String> {
+    let has_activation: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='issuer_activation')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(err)?;
+    if !has_activation {
+        return Ok(true);
+    }
+    let active: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='issuer_activation' AND EXISTS(SELECT 1 FROM issuer_activation WHERE singleton=1))",
+        [], |row| row.get(0),
+    ).map_err(err)?;
+    if !active {
+        return Ok(true);
+    }
+    let row = conn.query_row(
+        "SELECT device,inode,file_bytes,capacity_bytes,generation FROM issuer_reserve_identity WHERE singleton=1",
+        [],
+        |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, Vec<u8>>(3)?, r.get::<_, Vec<u8>>(4)?)),
+    ).optional();
+    let Ok(Some((device, inode, file_bytes, capacity_bytes, generation))) = row else {
+        return Ok(false);
+    };
+    let (Ok(device), Ok(inode), Ok(file_bytes), Ok(capacity_bytes), Ok(generation)) = (
+        <[u8; 8]>::try_from(device),
+        <[u8; 8]>::try_from(inode),
+        <[u8; 8]>::try_from(file_bytes),
+        <[u8; 8]>::try_from(capacity_bytes),
+        <[u8; 16]>::try_from(generation),
+    ) else {
+        return Ok(false);
+    };
+    let identity = super::issuer_reserve::Identity {
+        device: u64::from_le_bytes(device),
+        inode: u64::from_le_bytes(inode),
+        file_bytes: u64::from_le_bytes(file_bytes),
+        capacity_bytes: u64::from_le_bytes(capacity_bytes),
+        generation,
+    };
+    let database = std::fs::File::from(
+        rustix::fs::openat(
+            directory,
+            "canonical.sqlite",
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC
+                | rustix::fs::OFlags::NONBLOCK,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(err)?,
+    );
+    Ok(super::issuer_reserve::verify(directory.as_fd(), database.as_fd(), &identity).is_ok())
+}
+
+fn provision_physical_reserve(
+    ledger: &Ledger,
+    tx: &Transaction<'_>,
+    bytes: u64,
+) -> Result<(), String> {
+    let has_identity: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='issuer_reserve_identity' AND EXISTS(SELECT 1 FROM issuer_reserve_identity WHERE singleton=1))", [], |r| r.get(0)).map_err(err)?;
+    if has_identity {
+        if !ledger.issuer_reserve_ok {
+            return Err("issuer raw reserve unavailable; explicit reprovision required".into());
+        }
+        return Ok(());
+    }
+    let mut generation = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut generation))
+        .map_err(err)?;
+    let database = std::fs::File::from(
+        rustix::fs::openat(
+            &ledger.owner_dir,
+            "canonical.sqlite",
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC
+                | rustix::fs::OFlags::NONBLOCK,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(err)?,
+    );
+    let identity = super::issuer_reserve::allocate(
+        ledger.owner_dir.as_fd(),
+        database.as_fd(),
+        bytes,
+        generation,
+        RESERVE,
+    )
+    .map_err(err)?;
+    tx.execute(
+        "INSERT INTO issuer_reserve_identity VALUES(1,?1,?2,?3,?4,?5)",
+        params![
+            identity.device.to_le_bytes().as_slice(),
+            identity.inode.to_le_bytes().as_slice(),
+            identity.file_bytes.to_le_bytes().as_slice(),
+            identity.capacity_bytes.to_le_bytes().as_slice(),
+            identity.generation.as_slice()
+        ],
+    )
+    .map_err(err)?;
+    Ok(())
 }
 
 /// Count the staged database and conservatively charge a rollback journal
@@ -497,7 +616,7 @@ impl Ledger {
             Some(_) => {}
             None => {
                 tx.execute(
-                    "INSERT INTO issuer_activation VALUES (1,5,?1,?2,?3,?4)",
+                    "INSERT INTO issuer_activation VALUES (1,6,?1,?2,?3,?4)",
                     params![
                         requested.epoch,
                         requested.policy,
@@ -588,7 +707,10 @@ impl Ledger {
             return Err("issuer provision retention limit".into());
         }
         has_reserved_room(&tx, &self.dir, self.quota, requested.reserve)?;
-        tx.commit().map_err(err)
+        provision_physical_reserve(self, &tx, requested.reserve)?;
+        tx.commit().map_err(err)?;
+        self.issuer_reserve_ok = true;
+        Ok(())
     }
 
     pub(crate) fn issue_evidence_record(
@@ -665,6 +787,9 @@ impl Ledger {
                 ordinal,
             } => (request_digest, ordinal),
         };
+        if !self.issuer_reserve_ok {
+            return Err("issuer raw reserve unavailable; new commits refused".into());
+        }
         if ordinal > u64::from(scope.row_limit)
             || request.canonical_record.len() as u64
                 > scope.byte_limit.saturating_sub(scope.used_bytes)
