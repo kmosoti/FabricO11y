@@ -3875,8 +3875,12 @@ fn issuer_bounded_filesystem_full_preserves_receipt() {
     );
     drop(file);
     let full_fs = rustix::fs::statvfs(&mount).unwrap();
-    println!("filesystem_full_available={}", full_fs.f_bavail * block);
-    assert_eq!(full_fs.f_bavail, 0);
+    let available = full_fs.f_bavail.saturating_mul(block);
+    println!("filesystem_full_available={available}");
+    assert!(
+        available < next.canonical_record.len() as u64,
+        "remaining blocks must be smaller than the next record"
+    );
     assert!(filler_metadata.blocks() * 512 > 0);
     let before = ledger::issuer_sqlite_full_count();
     let failure = submit(&address, next.clone());
