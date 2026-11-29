@@ -742,6 +742,9 @@ mod tests {
         assert!(evidence.released_bytes >= 512 * 1024);
         assert!(evidence.free_after_bytes >= required_floor);
         assert!(evidence.free_after_bytes > free_before);
-        assert_eq!(verify(dir.as_fd(), db.as_fd(), &id), Err(Error::Missing));
+        assert!(matches!(
+            verify(dir.as_fd(), db.as_fd(), &id),
+            Err(Error::Missing)
+        ));
     }
 }
