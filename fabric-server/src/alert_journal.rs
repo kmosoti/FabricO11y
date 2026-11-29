@@ -40,7 +40,7 @@ pub struct PagePosition {
     pub after: u64,
 }
 /// A stored evaluation and its immutable receipt in commit order.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JournalEntry {
     pub request_id: String,
     pub expected_version: u64,
@@ -54,7 +54,7 @@ pub struct JournalPage {
     pub next: Option<PagePosition>,
 }
 /// An immutable event with its locally persisted work state sampled at this read.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InboxEntry {
     pub event: JournalEntry,
     pub work_state: Option<IntentState>,
@@ -130,8 +130,7 @@ fn require_disk(directory: &File) -> Result<(), JournalError> {
 }
 
 /// Local work state, not evidence of notification delivery.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IntentState {
     LegacyUnmanaged,
     Queued,

@@ -1,6 +1,9 @@
 //! Opt-in, in-process journal owner and ephemeral authenticated page cursors.
-use crate::alert_journal::{AlertJournal, PagePosition};
-use fabric::canonical::{self, Response};
+use crate::alert_journal::{AlertJournal, InboxEntry, IntentState, PagePosition};
+use fabric::canonical::{
+    self, AlertInboxEntry, AlertLifecycle, AlertValidity, AlertWorkState, Response,
+};
+use fabric_alert::{Lifecycle, Sample, Validity};
 use fabric_ops::{
     Shape,
     registry::{Descriptor, Operation, Registry},
@@ -45,7 +48,6 @@ struct Cursor {
     through: u64,
     after: u64,
     expires: u64,
-    instance: String,
 }
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -174,7 +176,6 @@ impl Runtime {
                     .as_secs()
                     .checked_add(300)
                     .ok_or("alert cursor clock")?,
-                instance: canonical::random_nonce_hex()?,
             };
             let body = serde_json::to_vec(&c).map_err(|_| "alert cursor encoding")?;
             Some(format!(
@@ -185,15 +186,10 @@ impl Runtime {
         } else {
             None
         };
-        let entries = page
-            .entries
-            .into_iter()
-            .map(|entry| serde_json::to_value(entry).map_err(|_| "alert inbox encoding"))
-            .collect::<Result<Vec<_>, _>>()?;
         let response = Response::AlertInboxPage {
             version,
             through: page.through,
-            entries,
+            entries: page.entries.into_iter().map(alert_entry).collect(),
             next_cursor,
         };
         if serde_json::to_vec(&response)
@@ -204,5 +200,43 @@ impl Runtime {
             return Err("alert inbox response limit".into());
         }
         Ok(response)
+    }
+}
+
+fn alert_entry(entry: InboxEntry) -> AlertInboxEntry {
+    let receipt = entry.event.receipt;
+    let input = receipt.decision.input;
+    AlertInboxEntry {
+        event_id: receipt.event_id,
+        intent_id: receipt.intent_id,
+        ordinal: receipt.version,
+        source_frontier: input.frontier,
+        evaluation_time: input.time,
+        lifecycle: match receipt.decision.lifecycle {
+            Lifecycle::Inactive => AlertLifecycle::Inactive,
+            Lifecycle::Pending => AlertLifecycle::Pending,
+            Lifecycle::Firing => AlertLifecycle::Firing,
+            Lifecycle::Recovering => AlertLifecycle::Recovering,
+            Lifecycle::Resolved => AlertLifecycle::Resolved,
+        },
+        validity: match receipt.decision.validity {
+            Validity::Covered => AlertValidity::Covered,
+            Validity::NoData => AlertValidity::NoData,
+            Validity::Stale => AlertValidity::Stale,
+            Validity::Partial => AlertValidity::Partial,
+            Validity::Error => AlertValidity::Error,
+            Validity::Unavailable => AlertValidity::Unavailable,
+            Validity::Denied => AlertValidity::Denied,
+        },
+        evidence_reference: match input.sample {
+            Sample::Covered { evidence, .. } => Some(evidence),
+            Sample::Missing(_) => None,
+        },
+        work_state: entry.work_state.map(|state| match state {
+            IntentState::LegacyUnmanaged => AlertWorkState::LegacyUnmanaged,
+            IntentState::Queued => AlertWorkState::Queued,
+            IntentState::Leased => AlertWorkState::Leased,
+            IntentState::Uncertain => AlertWorkState::Uncertain,
+        }),
     }
 }

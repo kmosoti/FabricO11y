@@ -376,6 +376,53 @@ pub enum Request {
         query_id: String,
     },
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertLifecycle {
+    Inactive,
+    Pending,
+    Firing,
+    Recovering,
+    Resolved,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertValidity {
+    Covered,
+    NoData,
+    Stale,
+    Partial,
+    Error,
+    Unavailable,
+    Denied,
+}
+
+/// The current local work state. Transport acceptance is a distinct contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertWorkState {
+    LegacyUnmanaged,
+    Queued,
+    Leased,
+    Uncertain,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlertInboxEntry {
+    pub event_id: String,
+    pub intent_id: Option<String>,
+    pub ordinal: u64,
+    pub source_frontier: u64,
+    pub evaluation_time: u64,
+    pub lifecycle: AlertLifecycle,
+    pub validity: AlertValidity,
+    /// An issuer-provided evidence reference. The page grants no evidence read.
+    pub evidence_reference: Option<[u8; 32]>,
+    pub work_state: Option<AlertWorkState>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Response {
@@ -399,7 +446,7 @@ pub enum Response {
     AlertInboxPage {
         version: u32,
         through: u64,
-        entries: Vec<serde_json::Value>,
+        entries: Vec<AlertInboxEntry>,
         next_cursor: Option<String>,
     },
     PlanCursorsRevoked,
