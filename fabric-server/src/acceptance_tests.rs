@@ -2015,6 +2015,141 @@ fn alert_inbox_real_serve_config_and_cli_process() {
     };
     run_cli(0);
     run_cli(1);
+    if let Some(mcp_bin) = std::env::var_os("FABRIC_ALERT_INBOX_MCP_TEST_BIN") {
+        use std::io::{BufRead, BufReader, Write as _};
+        let mcp_bin = PathBuf::from(mcp_bin);
+        assert!(
+            mcp_bin.is_absolute()
+                && mcp_bin.is_file()
+                && fs::canonicalize(&mcp_bin).is_ok_and(|actual| actual == mcp_bin),
+            "exact canonical MCP executable required"
+        );
+        let mut mcp = Guard(
+            Command::new(mcp_bin)
+                .env_clear()
+                .env("TMPDIR", root.path())
+                .env("FABRIC_MCP_MODE", "alert-reader")
+                .env("FABRIC_ALERT_ENDPOINT", &config.listen)
+                .env("FABRIC_ALERT_CREDENTIAL_FILE", &alert_credential)
+                .env("FABRIC_ALERT_EXPECTED_AUTHORITY", &authority)
+                .env("FABRIC_ALERT_EXPECTED_PROVISION", "journal-1")
+                .env("FABRIC_ALERT_EXPECTED_PRINCIPAL", "alice")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let mut input = mcp.0.stdin.take().unwrap();
+        let output = mcp.0.stdout.take().unwrap();
+        let (sender, receiver) = mpsc::sync_channel::<serde_json::Value>(8);
+        let reader = thread::spawn(move || {
+            let mut output = BufReader::new(output);
+            loop {
+                let mut line = Vec::new();
+                let Ok(count) = output
+                    .by_ref()
+                    .take(1024 * 1024 + 1)
+                    .read_until(b'\n', &mut line)
+                else {
+                    break;
+                };
+                if count == 0 || count > 1024 * 1024 || line.last() != Some(&b'\n') {
+                    break;
+                }
+                let Ok(value) = serde_json::from_slice(&line) else {
+                    break;
+                };
+                if sender.send(value).is_err() {
+                    break;
+                }
+            }
+        });
+        let receive = || {
+            let value = receiver
+                .recv_timeout(Duration::from_secs(10))
+                .expect("bounded MCP response");
+            assert!(
+                !serde_json::to_string(&value)
+                    .unwrap()
+                    .contains(ALERT_SECRET)
+            );
+            value
+        };
+        writeln!(input, "{}", serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{"protocolVersion":"2025-03-26", "capabilities":{}, "clientInfo":{"name":"alert-fixture", "version":"1"}}})).unwrap();
+        input.flush().unwrap();
+        let initialized = receive();
+        assert_eq!(initialized["id"], 1);
+        assert!(initialized["result"]["capabilities"]["tools"].is_object());
+        writeln!(
+            input,
+            "{}",
+            serde_json::json!({"jsonrpc":"2.0", "method":"notifications/initialized"})
+        )
+        .unwrap();
+        writeln!(
+            input,
+            "{}",
+            serde_json::json!({"jsonrpc":"2.0", "id":2, "method":"tools/list", "params":{}})
+        )
+        .unwrap();
+        input.flush().unwrap();
+        let listed = receive();
+        assert_eq!(listed["id"], 2);
+        let mut names: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["alert_inbox_page", "alert_inbox_resume"]);
+        writeln!(input, "{}", serde_json::json!({"jsonrpc":"2.0", "id":3, "method":"tools/call", "params":{"name":"alert_inbox_page", "arguments":{"limit":1}}})).unwrap();
+        input.flush().unwrap();
+        let first = receive();
+        assert_eq!(first["id"], 3);
+        assert_ne!(first["result"]["isError"], true);
+        let first_body: serde_json::Value =
+            serde_json::from_str(first["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let first_page = &first_body["telemetry_payload"];
+        assert_eq!(first_page["authority"], authority);
+        assert_eq!(first_page["provision"], "journal-1");
+        assert_eq!(first_page["principal"], "alice");
+        assert_eq!(first_page["entries"][0]["event_id"], event_ids[0]);
+        assert_eq!(first_page["entries"][0]["ordinal"], 1);
+        assert!(first_page.get("next_cursor").is_none());
+        let anchor = serde_json::json!({"ordinal":"1", "event_id": first_page["entries"][0]["event_id"], "receipt_sha256": first_page["entries"][0]["receipt_sha256"], "limit":1});
+        writeln!(input, "{}", serde_json::json!({"jsonrpc":"2.0", "id":4, "method":"tools/call", "params":{"name":"alert_inbox_resume", "arguments":anchor}})).unwrap();
+        input.flush().unwrap();
+        let second = receive();
+        assert_eq!(second["id"], 4);
+        assert_ne!(second["result"]["isError"], true);
+        let second_body: serde_json::Value =
+            serde_json::from_str(second["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            second_body["telemetry_payload"]["entries"][0]["event_id"],
+            event_ids[1]
+        );
+        assert_eq!(second_body["telemetry_payload"]["entries"][0]["ordinal"], 2);
+        let mut bad = anchor.clone();
+        let digest = bad["receipt_sha256"].as_array_mut().unwrap();
+        digest[0] = (digest[0].as_u64().unwrap() ^ 1).into();
+        writeln!(input, "{}", serde_json::json!({"jsonrpc":"2.0", "id":5, "method":"tools/call", "params":{"name":"alert_inbox_resume", "arguments":bad}})).unwrap();
+        input.flush().unwrap();
+        let gap = receive();
+        assert_eq!(gap["id"], 5);
+        assert_eq!(gap["result"]["isError"], true);
+        assert!(
+            gap["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("resume gap")
+        );
+        drop(input);
+        drop(mcp);
+        drop(receiver);
+        reader.join().unwrap();
+    }
     drop(serving);
     // A pre-existing empty regular file is not a provisioned journal.
     let empty = root.path().join("empty-journal");
