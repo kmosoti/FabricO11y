@@ -637,3 +637,13 @@ date = 2026-11-28
 added_by = "agent"
 human_ratified = false
 related = ["D-0192", "D-0305"]
+
+[[records]]
+id = "O-0309"
+source_path = "knowledge/observations/O-0309-gateway-denial-framing.md"
+title = "Gateway denial framing"
+type = "observation"
+status = "observed"
+date = 2026-11-28
+added_by = "agent"
+human_ratified = false
