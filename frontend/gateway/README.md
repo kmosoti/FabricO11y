@@ -11,8 +11,10 @@ holder, strip untrusted identity headers, prevent caching, and forward only to
 this socket. Configure the exact external Host and Origin. The proxy must not
 expose the socket to untrusted local users or add broad CORS. The gateway accepts
 only POST `/api/v1/query`; it has four connection slots, closes each connection
-after one request, and applies a 15-second connection deadline. Request scope
-must be a subset of the independently configured authority and origins. The
+after one request, and applies a 15-second connection deadline. For a Host or
+Origin denial with valid bounded framing, the gateway discards the declared
+body before returning HTTP 403 to the proxy. Request scope must be a subset of
+the independently configured authority and origins. The
 canonical credential remains in its owner-provisioned file and is checked by
 the authenticated canonical client. Backend errors are not returned verbatim.
 

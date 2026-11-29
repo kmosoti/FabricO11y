@@ -371,8 +371,10 @@ The separate frontend workspace contains the transport-free `fabric-app-core`
 reducer and an explicitly selected `fabric-ui-dom` browser renderer. The
 separately packaged native gateway accepts only bounded run-list and run-summary
 queries on a private Unix socket. Its owner-provisioned authority and source
-scope constrain the authenticated canonical query client. A responsive layout
-is present; mobile behavior has not been qualified.
+scope constrain the authenticated canonical query client. On Host or Origin
+denial, the gateway discards a valid bounded request body within the existing
+connection deadline and returns 403 without invoking that client. A responsive
+layout is present. Mobile behavior remains unqualified.
 
 ```mermaid
 flowchart LR
