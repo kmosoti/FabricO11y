@@ -1478,6 +1478,21 @@ fn alert_inbox_native_cursor_is_scoped_and_freezes_frontier() {
     let address = server.address();
     let stop = server.stop_handle();
     let task = thread::spawn(move || server.serve().unwrap());
+    assert!(
+        matches!(exchange(&address, "alice-alert-secret-for-test", &Request::AlertInboxPageBound { limit: 1 }),
+        Response::AlertInboxPageBound { version: 1, authority: ref found_authority, ref principal, provision: ref found_provision, through: 2, ref entries, .. }
+        if found_authority == &authority && principal == "alice" && found_provision == "journal-1" && entries.len() == 1)
+    );
+    for credential in [READER, NODE, WRITER] {
+        assert!(matches!(
+            exchange(
+                &address,
+                credential,
+                &Request::AlertInboxPageBound { limit: 1 }
+            ),
+            Response::Error { .. }
+        ));
+    }
     let request = |cursor| Request::AlertInboxPage {
         version: 1,
         limit: 1,
@@ -1631,6 +1646,11 @@ fn alert_inbox_native_cursor_is_scoped_and_freezes_frontier() {
             Response::Error { .. }
         ));
     }
+    assert!(
+        matches!(exchange(&address, "alice-alert-secret-for-test", &Request::AlertInboxResumeBound { limit: 1, checkpoint: checkpoint.clone() }),
+        Response::AlertInboxPageBound { version: 1, authority: ref found_authority, ref principal, provision: ref found_provision, through: 3, ref entries, .. }
+        if found_authority == &authority && principal == "alice" && found_provision == "journal-1" && entries.len() == 1 && entries[0].ordinal == 3)
+    );
     let latest = match exchange(&address, "alice-alert-secret-for-test", &resume(checkpoint)) {
         Response::AlertInboxPage {
             through: 3,

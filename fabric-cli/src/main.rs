@@ -33,6 +33,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
+mod alert_inbox;
 mod corpus;
 mod device_memory;
 mod guide;
@@ -114,6 +115,8 @@ enum Commands {
     Custody(CustodyArgs),
     /// Check whether an exact Spindle receipt is queryable from committed projection.
     ProjectionReady(projection_ready::Args),
+    /// Poll a provisioned alert inbox with a durable local checkpoint (JSON only).
+    AlertInbox(alert_inbox::Args),
     /// Inspect a bounded list of receipts at one canonical source barrier.
     ReceiptBatchReady(receipt_batch::Args),
     /// Check current local services and, optionally, canonical progress for this origin.
@@ -300,6 +303,9 @@ async fn run() -> Result<(), String> {
     if let Commands::ProductionReady(args) = &cli.command {
         std::process::exit(production_ready::run(&cli, &matches, args, format).await);
     }
+    if let Commands::AlertInbox(args) = &cli.command {
+        return alert_inbox::run(args, cli.arrow || cli.table);
+    }
     let (profile_path, profile) = settings::load_profile(cli.config.as_deref())?;
     let (data_dir, _) = settings::data_dir(&cli, &matches, &profile);
     if let Commands::ProjectionReady(args) = cli.command {
@@ -321,6 +327,7 @@ async fn run() -> Result<(), String> {
 
     match &cli.command {
         Commands::Guide(_)
+        | Commands::AlertInbox(_)
         | Commands::Corpus(_)
         | Commands::SpindleOtelMapping(_)
         | Commands::ProjectionReady(_)

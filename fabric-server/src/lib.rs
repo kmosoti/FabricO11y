@@ -1177,7 +1177,10 @@ fn handle(
     if alert.is_some()
         && !matches!(
             &request,
-            Request::AlertInboxPage { .. } | Request::AlertInboxResume { .. }
+            Request::AlertInboxPage { .. }
+                | Request::AlertInboxResume { .. }
+                | Request::AlertInboxPageBound { .. }
+                | Request::AlertInboxResumeBound { .. }
         )
     {
         return Err("alert credential required for inbox only".into());
@@ -1254,6 +1257,28 @@ fn handle(
                     version,
                     limit,
                     checkpoint,
+                )
+        }
+        Request::AlertInboxPageBound { limit } => {
+            let (principal, provision) = alert.ok_or("alert credential required")?;
+            reads
+                .alert_inbox
+                .as_ref()
+                .ok_or("alert inbox disabled")?
+                .bound_page(grant.authority(), principal, provision, limit, None)
+        }
+        Request::AlertInboxResumeBound { limit, checkpoint } => {
+            let (principal, provision) = alert.ok_or("alert credential required")?;
+            reads
+                .alert_inbox
+                .as_ref()
+                .ok_or("alert inbox disabled")?
+                .bound_page(
+                    grant.authority(),
+                    principal,
+                    provision,
+                    limit,
+                    Some(checkpoint),
                 )
         }
         Request::AcceptPlan { body } => {
