@@ -167,14 +167,14 @@ fn activation(tx: &Transaction<'_>) -> Result<Option<Activation>, String> {
 }
 
 fn verify_reserve(tx: &Transaction<'_>, directory: &std::os::fd::OwnedFd) -> Result<(), String> {
-    let Some((_, _, reserve, _)) = activation(tx)? else {
+    let Some(active) = activation(tx)? else {
         return Err("issuer raw reserve unavailable; new commits refused".into());
     };
     let row = tx.query_row(
         "SELECT device,inode,file_bytes,capacity_bytes,generation FROM issuer_reserve_identity WHERE singleton=1",
         [],
         |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, Vec<u8>>(3)?, r.get::<_, Vec<u8>>(4)?)),
-    ).optional().map_err(|_| "issuer raw reserve unavailable; new commits refused")?;
+    ).optional().map_err(|_| "issuer raw reserve unavailable; new commits refused".to_owned())?;
     let Some((device, inode, file_bytes, capacity_bytes, generation)) = row else {
         return Err("issuer raw reserve unavailable; new commits refused".into());
     };
@@ -194,7 +194,7 @@ fn verify_reserve(tx: &Transaction<'_>, directory: &std::os::fd::OwnedFd) -> Res
         capacity_bytes: u64::from_le_bytes(capacity_bytes),
         generation,
     };
-    if identity.capacity_bytes != reserve {
+    if identity.capacity_bytes != active.reserve {
         return Err("issuer raw reserve unavailable; new commits refused".into());
     }
     let database = std::fs::File::from(
@@ -207,14 +207,14 @@ fn verify_reserve(tx: &Transaction<'_>, directory: &std::os::fd::OwnedFd) -> Res
                 | rustix::fs::OFlags::NONBLOCK,
             rustix::fs::Mode::empty(),
         )
-        .map_err(|_| "issuer raw reserve unavailable; new commits refused")?,
+        .map_err(|_| "issuer raw reserve unavailable; new commits refused".to_owned())?,
     );
     super::issuer_reserve::verify(directory.as_fd(), database.as_fd(), &identity)
-        .map_err(|_| "issuer raw reserve unavailable; new commits refused")
+        .map_err(|_| "issuer raw reserve unavailable; new commits refused".to_owned())
 }
 
 fn provision_physical_reserve(
-    ledger: &Ledger,
+    owner_dir: &std::os::fd::OwnedFd,
     tx: &Transaction<'_>,
     bytes: u64,
     allow_allocate: bool,
@@ -241,7 +241,7 @@ fn provision_physical_reserve(
         .map_err(err)?;
     let database = std::fs::File::from(
         rustix::fs::openat(
-            &ledger.owner_dir,
+            owner_dir,
             "canonical.sqlite",
             rustix::fs::OFlags::RDONLY
                 | rustix::fs::OFlags::NOFOLLOW
@@ -252,7 +252,7 @@ fn provision_physical_reserve(
         .map_err(err)?,
     );
     let identity = super::issuer_reserve::allocate(
-        ledger.owner_dir.as_fd(),
+        owner_dir.as_fd(),
         database.as_fd(),
         bytes,
         generation,
@@ -705,7 +705,7 @@ impl Ledger {
             return Err("issuer provision retention limit".into());
         }
         has_reserved_room(&tx, &self.dir, self.quota, requested.reserve)?;
-        provision_physical_reserve(self, &tx, requested.reserve, !was_active)?;
+        provision_physical_reserve(&self.owner_dir, &tx, requested.reserve, !was_active)?;
         tx.commit().map_err(err)?;
         Ok(())
     }

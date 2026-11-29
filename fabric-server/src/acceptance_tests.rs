@@ -2588,7 +2588,7 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
         );
     }
     assert!(
-        matches!(submit(&address, ROTATED, first), Response::EvidenceRecordIssued { receipt } if receipt == saved)
+        matches!(submit(&address, ROTATED, first.clone()), Response::EvidenceRecordIssued { receipt } if receipt == saved)
     );
     assert!(
         matches!(exchange(&address, ROTATED, &read_revision), Response::IssuedEvidenceRecord { readback }
