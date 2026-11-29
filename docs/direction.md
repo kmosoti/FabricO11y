@@ -9,10 +9,11 @@ versioned Spindle observations have their own custody-backed path. Neither is
 an OTLP protocol implementation. Standard OTLP transports and payloads,
 resource/scope metadata, distinct observed/start/end timestamps, and the richer
 histogram, exemplar, arbitrary structured log-body, and span-event/link fields
-are not represented by the current local rows. Future OTLP interoperability is a product aspiration:
-a separate adapter would need an explicit, documented mapping and fidelity
-limits before it could be described as supported. It does not change the current
-wire contract.
+are not represented by the current local rows. A narrow read-time semantic
+comparison for selected retained records is documented in the
+[architecture](architecture.md#selected-read-time-semantic-mapping); it reports
+projection losses and does not implement OTLP or change the wire contract.
+Broader OTLP interoperability remains a separate product aspiration.
 
 ## Core Architectural Principles
 

@@ -668,3 +668,14 @@ date = 2026-11-28
 added_by = "agent"
 human_ratified = false
 related = ["D-0010", "O-0182"]
+
+[[records]]
+id = "D-0237"
+source_path = "knowledge/decisions/D-0237-read-time-telemetry-mapping.md"
+title = "Read-time selected telemetry mapping"
+type = "decision"
+status = "proposed"
+date = 2026-11-28
+added_by = "agent"
+human_ratified = false
+related = ["D-0217", "D-0218"]

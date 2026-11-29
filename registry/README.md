@@ -53,6 +53,13 @@ Spindle custody and series accounting required for v5 projection. This local
 JSON shape is not OTLP JSON. See [architecture](../docs/architecture.md#local-ingest-and-versioned-observation-boundary)
 for the fields retained by each projection.
 
+The separate [selected read-time semantic mapping](../docs/architecture.md#selected-read-time-semantic-mapping)
+compares three retained record shapes against OpenTelemetry specification
+[v1.63.0](https://github.com/open-telemetry/opentelemetry-specification/releases/tag/v1.63.0)
+and semantic conventions [v1.37.0](https://github.com/open-telemetry/semantic-conventions/releases/tag/v1.37.0).
+Those pinned references do not change any immutable Fabric wire descriptor and
+do not imply OTLP transport support.
+
 `registry/v3/fixtures.json`, `registry/v4/fixtures.json`, and
 `registry/v5/fixtures.json` are independent wire-contract cases. The v4 and v5
 fixture bytes are pinned by the registry checker. Duplicate-key V5 cases retain
