@@ -41,6 +41,7 @@ pub struct Ledger {
     engine: Option<crate::engine::Greptime>,
     pub authority: String,
     owner_dir: OwnedFd,
+    issuer_storage_provisioned: bool,
     _lock: ExclusiveLock,
 }
 fn err(e: impl std::fmt::Display) -> String {
@@ -386,6 +387,13 @@ CREATE INDEX IF NOT EXISTS pending_records ON records(id) WHERE published=0;").m
             None
         };
         File::open(dir).and_then(|f| f.sync_all()).map_err(err)?;
+        let issuer_storage_provisioned = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='issuer_activation')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(err)?;
         let mut ledger = Self {
             conn,
             dir: dir.to_owned(),
@@ -396,6 +404,7 @@ CREATE INDEX IF NOT EXISTS pending_records ON records(id) WHERE published=0;").m
             engine,
             authority,
             owner_dir,
+            issuer_storage_provisioned,
             _lock: lock,
         };
         if let Some(engine) = &ledger.engine {
@@ -1150,6 +1159,9 @@ CREATE INDEX IF NOT EXISTS pending_records ON records(id) WHERE published=0;").m
                 params![origin, through],
             )
             .map_err(err)?;
+        }
+        if self.issuer_storage_provisioned && !engine_mode {
+            issuer::ensure_raw_commit_headroom(&tx, &self.owner_dir)?;
         }
         tx.commit().map_err(err)?;
         self.recover_pending()?;
