@@ -1,4 +1,5 @@
 //! Credential-bound MCP and optional local HTTP adapters.
+mod alert_inbox;
 #[cfg(feature = "local-http")]
 mod local_http;
 use fabric::{
@@ -860,6 +861,13 @@ Reader mode (default):
   FABRIC_CREDENTIAL_FILE or FABRIC_CREDENTIAL
   FABRIC_MCP_LIVE_SOCKET (stdio only)
 
+Alert-reader mode (stdio only; selected by FABRIC_MCP_MODE=alert-reader):
+  FABRIC_ALERT_ENDPOINT
+  FABRIC_ALERT_CREDENTIAL_FILE
+  FABRIC_ALERT_EXPECTED_AUTHORITY
+  FABRIC_ALERT_EXPECTED_PROVISION
+  FABRIC_ALERT_EXPECTED_PRINCIPAL
+
 Writer mode (selected by FABRIC_MCP_MODE):
   FABRIC_ENDPOINT
   FABRIC_WRITER_CREDENTIAL_FILE (required)
@@ -876,10 +884,13 @@ Local HTTP mode:
         }
         Some(_) => return Err(USAGE.into()),
     }
+    if std::env::var("FABRIC_MCP_MODE").as_deref() == Ok("alert-reader") {
+        return alert_inbox::run().await;
+    }
     let writer_mode = match std::env::var("FABRIC_MCP_MODE").as_deref() {
         Err(std::env::VarError::NotPresent) | Ok("reader") => false,
         Ok("writer") => true,
-        _ => return Err("FABRIC_MCP_MODE must be reader or writer".into()),
+        _ => return Err("FABRIC_MCP_MODE must be reader, writer, or alert-reader".into()),
     };
     let live_socket = std::env::var_os("FABRIC_MCP_LIVE_SOCKET");
     if writer_mode && live_socket.is_some() {
