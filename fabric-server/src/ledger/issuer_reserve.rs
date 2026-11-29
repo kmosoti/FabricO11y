@@ -50,12 +50,14 @@ pub(crate) enum Error {
         allocated_bytes: u64,
         required_after_bytes: u64,
     },
+    #[cfg(test)]
     ReleasedButUncertain {
         operation: &'static str,
         errno: Option<Errno>,
         free_before_bytes: u64,
         free_after_bytes: Option<u64>,
     },
+    #[cfg(test)]
     ReleasedButInsufficient {
         released_bytes: u64,
         required_release_bytes: u64,
@@ -79,6 +81,7 @@ impl fmt::Display for Error {
                 f,
                 "reserve release cannot meet floor: free={free_bytes} allocated={allocated_bytes} required={required_after_bytes}"
             ),
+            #[cfg(test)]
             Self::ReleasedButUncertain {
                 operation,
                 errno,
@@ -88,6 +91,7 @@ impl fmt::Display for Error {
                 f,
                 "reserve was unlinked but release is uncertain during {operation}: errno={errno:?} free_before={free_before_bytes} free_after={free_after_bytes:?}"
             ),
+            #[cfg(test)]
             Self::ReleasedButInsufficient {
                 released_bytes,
                 required_release_bytes,
@@ -104,6 +108,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(test)]
 pub(crate) struct ReleaseEvidence {
     pub free_before_bytes: u64,
     pub free_after_bytes: u64,
@@ -341,6 +346,7 @@ pub(crate) fn verify(
 /// `ReleasedButUncertain` or `ReleasedButInsufficient`, so the caller can keep
 /// issuer writes disabled. The file descriptor is closed before `statvfs` to
 /// ensure an unlinked ext4 inode has released its allocated blocks.
+#[cfg(test)]
 pub(crate) fn release_for_raw(
     directory: BorrowedFd<'_>,
     database: BorrowedFd<'_>,
