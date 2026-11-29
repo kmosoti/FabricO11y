@@ -1317,6 +1317,341 @@ mod v4_bridge_tests {
     };
     use fabric::run::RunContext;
     #[test]
+    #[ignore = "requires explicit packaged spindle binary and private disk TMPDIR"]
+    fn real_spindle_v3_v4_custody_restart_and_projection() {
+        use fabric::observation::{ObservationV3, REGISTRY_V3, VERSION_V3};
+        use fabric::spindle::{self, Reply, Request};
+        use std::{
+            fs,
+            os::unix::fs::PermissionsExt,
+            path::{Path, PathBuf},
+            process::{Child, Command, Stdio},
+            thread,
+        };
+        struct Owned(Child);
+        impl Drop for Owned {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        fn wait(child: &mut Child) {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(status.success());
+                    return;
+                }
+                assert!(Instant::now() < deadline, "spindle stop timeout");
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        fn request(socket: &Path, request: &Request) -> Result<Reply, String> {
+            spindle::transport::request(socket, request, Instant::now() + Duration::from_secs(2))
+        }
+        fn launch(bin: &Path, config: &Path, socket: &Path) -> (Owned, String) {
+            let mut child = Owned(
+                Command::new(bin)
+                    .env_clear()
+                    .arg("serve")
+                    .arg(config)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            );
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                if let Ok(Reply::FabricProgress { origin, .. }) =
+                    request(socket, &Request::FabricProgress)
+                {
+                    return (child, origin);
+                }
+                assert!(
+                    child.0.try_wait().unwrap().is_none(),
+                    "spindle exited before ready"
+                );
+                assert!(Instant::now() < deadline, "spindle readiness timeout");
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+        let binary = PathBuf::from(
+            std::env::var_os("FABRIC_BRIDGE_SPINDLE_TEST_BIN").expect("explicit spindle binary"),
+        );
+        assert!(binary.is_absolute() && binary.is_file());
+        let root = tempfile::tempdir_in(std::env::var_os("TMPDIR").expect("disk TMPDIR")).unwrap();
+        assert!(!root.path().starts_with("/tmp") && !root.path().starts_with("/dev/shm"));
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = root.path().join("spindle.sock");
+        let config = root.path().join("spindle.json");
+        fs::write(&config,serde_json::to_vec(&serde_json::json!({"socket":socket,"storage":root.path().join("custody"),"quota_bytes":67108864,"max_connections":8,"client_timeout_ms":2000,"files":[],"journal":null,"host":null})).unwrap()).unwrap();
+        let (mut child, origin) = launch(&binary, &config, &socket);
+        let Reply::Lease { generation, .. } = request(
+            &socket,
+            &Request::LeaseForOrigin {
+                producer: "bridge-fixture".into(),
+                expected_origin: origin.clone(),
+            },
+        )
+        .unwrap() else {
+            panic!("lease unavailable")
+        };
+        let identity = |sequence| Identity {
+            producer: "bridge-fixture".into(),
+            generation: generation.clone(),
+            sequence,
+        };
+        let context = RunContext {
+            run_id: "00000000-0000-4000-8000-000000000001".into(),
+        };
+        let log = ObservationV3 {
+            version: VERSION_V3,
+            registry: REGISTRY_V3.into(),
+            identity: identity(1),
+            timestamp_ns: 1_234_567,
+            resource: "worker.service".into(),
+            context: context.clone(),
+            data: Data::Log {
+                level: Level::Warn,
+                message: "fixture-log".into(),
+            },
+        };
+        let metric = ObservationV3 {
+            version: VERSION_V3,
+            registry: REGISTRY_V3.into(),
+            identity: identity(2),
+            timestamp_ns: 2_345_678,
+            resource: "worker.service".into(),
+            context: context.clone(),
+            data: Data::Metric {
+                name: "latency".into(),
+                unit: "ms".into(),
+                value: 2.5,
+                metric_type: MetricType::Gauge,
+                reset: false,
+            },
+        };
+        let trace_id = "11111111111111111111111111111111";
+        let span_id = "2222222222222222";
+        let parent = "3333333333333333";
+        let trace = ObservationV4 {
+            version: VERSION_V4,
+            registry: REGISTRY_V4.into(),
+            identity: identity(3),
+            timestamp_ns: 3_456_789,
+            resource: "worker.service".into(),
+            context,
+            data: Data::ServiceRequest {
+                service: "service".into(),
+                operation: "operation".into(),
+                duration_ns: 1_500_000,
+                status: Outcome::Error,
+                trace_id: Some(trace_id.into()),
+            },
+            span: SpanContext {
+                trace_id: trace_id.into(),
+                span_id: span_id.into(),
+                parent_span_id: Some(parent.into()),
+            },
+        };
+        let raw = [
+            serde_json::to_vec(&log).unwrap(),
+            serde_json::to_vec(&metric).unwrap(),
+            encode_v4(&trace).unwrap(),
+        ];
+        for (index, bytes) in raw.iter().enumerate() {
+            let receipt = spindle::transport::submit_bytes(
+                &socket,
+                bytes,
+                Instant::now() + Duration::from_secs(3),
+            )
+            .unwrap();
+            assert_eq!(receipt.id, (index + 1) as u64);
+            assert_eq!(receipt.identity, identity((index + 1) as u64));
+        }
+        assert!(matches!(
+            request(&socket, &Request::Stop).unwrap(),
+            Reply::Stopped
+        ));
+        wait(&mut child.0);
+        let (mut child, reopened_origin) = launch(&binary, &config, &socket);
+        assert_eq!(reopened_origin, origin);
+        let retained = spindle::transport::read_raw_for_origin_batch(
+            &socket,
+            &origin,
+            0,
+            3,
+            Instant::now() + Duration::from_secs(3),
+        )
+        .unwrap();
+        assert_eq!(retained.len(), 3);
+        for (index, (id, bytes)) in retained.iter().enumerate() {
+            assert_eq!(*id, (index + 1) as u64);
+            assert_eq!(bytes, &raw[index]);
+        }
+        for (index, (id, _)) in retained.iter().enumerate() {
+            let report = crate::otel_mapping::read_retained(&socket, &origin, *id).unwrap();
+            let report = serde_json::to_value(report).unwrap();
+            assert_eq!(report["custody_read"], true);
+            assert_eq!(report["source"]["origin"], origin);
+            assert_eq!(report["source"]["record_id"], (index + 1).to_string());
+            assert_eq!(
+                report["timestamp_remainder_ns"],
+                [234567, 345678, 456789][index]
+            );
+            assert!(
+                report["projection_losses"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|loss| loss["class"] == "precision_reduced")
+            );
+            if index == 1 {
+                assert_eq!(report["data"]["unit"], "ms");
+            }
+            if index == 2 {
+                assert_eq!(report["data"]["parent_span_id"], parent);
+            }
+        }
+        assert!(matches!(
+            crate::otel_mapping::read_retained(&socket, &origin, 4),
+            Err(crate::otel_mapping::Refusal::Unavailable)
+        ));
+        assert!(matches!(
+            crate::otel_mapping::read_retained(&socket, "foreign-origin", 1),
+            Err(crate::otel_mapping::Refusal::Unavailable)
+        ));
+        if let Some(binary) = std::env::var_os("FABRIC_MAPPING_CLI_TEST_BIN") {
+            let binary = PathBuf::from(binary);
+            assert!(
+                binary.is_absolute()
+                    && binary.is_file()
+                    && fs::canonicalize(&binary).is_ok_and(|p| p == binary)
+            );
+            let output_path = root.path().join("mapping.json");
+            let output = fs::File::create(&output_path).unwrap();
+            let mut cli = Owned(
+                Command::new(binary)
+                    .env_clear()
+                    .env("TMPDIR", root.path())
+                    .args(["--json", "spindle-otel-mapping", "--socket"])
+                    .arg(&socket)
+                    .args(["--origin", &origin, "--record-id", "2"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::from(output))
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            );
+            wait(&mut cli.0);
+            let value: serde_json::Value =
+                serde_json::from_slice(&fs::read(output_path).unwrap()).unwrap();
+            assert_eq!(value["status"], "ok");
+            assert_eq!(value["report"]["data"]["unit"], "ms");
+        }
+        let catalog = CatalogStore::open(root.path().join("projection")).unwrap();
+        let poll =
+            poll_spindle_projection_records(&socket, &catalog, 0, 3, "fixture-host").unwrap();
+        assert!(poll.tail_error.is_none());
+        assert_eq!(poll.records.len(), 3);
+        for (index, (key, _)) in poll.records.iter().enumerate() {
+            assert_eq!(key.origin, origin);
+            assert_eq!(key.record_id, (index + 1) as u64);
+            assert_eq!(key.producer, "bridge-fixture");
+            assert_eq!(key.generation, generation);
+            assert_eq!(key.sequence, (index + 1) as u64);
+        }
+        let IngestEnvelope::Log(projected) = &poll.records[0].1 else {
+            panic!("log projection")
+        };
+        assert_eq!(
+            (
+                projected.timestamp_ms,
+                projected.level.as_str(),
+                projected.source.as_str(),
+                projected.unit.as_str(),
+                projected.message.as_str()
+            ),
+            (1, "warn", "bridge-fixture", "worker.service", "fixture-log")
+        );
+        let attrs: serde_json::Value = serde_json::from_str(&projected.attributes_json).unwrap();
+        assert_eq!(
+            attrs,
+            serde_json::json!({"kind":"log","generation":generation,"sequence":1,"version":3,"context_run_id":"00000000-0000-4000-8000-000000000001"})
+        );
+        assert!(attrs.get("timestamp_ns").is_none() && attrs.get("registry").is_none());
+        let IngestEnvelope::Metric(projected) = &poll.records[1].1 else {
+            panic!("metric projection")
+        };
+        assert_eq!(
+            (
+                projected.timestamp_ms,
+                projected.name.as_str(),
+                projected.value,
+                projected.host.as_str(),
+                projected.slice.as_str(),
+                projected.unit.as_str(),
+                projected.pid
+            ),
+            (
+                2,
+                "latency",
+                2.5,
+                "fixture-host",
+                "spindle",
+                "worker.service",
+                None
+            )
+        );
+        let labels: serde_json::Value = serde_json::from_str(&projected.labels_json).unwrap();
+        assert_eq!(labels["metric_unit"], "ms");
+        assert_eq!(labels["metric_type"], "gauge");
+        assert_eq!(labels["producer"], "bridge-fixture");
+        assert_eq!(labels["sequence"], 2);
+        assert!(labels.get("timestamp_ns").is_none() && labels.get("registry").is_none());
+        let IngestEnvelope::Trace(projected) = &poll.records[2].1 else {
+            panic!("trace projection")
+        };
+        assert_eq!(
+            (
+                projected.timestamp_ms,
+                projected.trace_id.as_str(),
+                projected.span_id.as_str(),
+                projected.parent_span_id.as_deref(),
+                projected.name.as_str(),
+                projected.service.as_str(),
+                projected.duration_ms,
+                projected.status.as_str()
+            ),
+            (
+                3,
+                trace_id,
+                span_id,
+                Some(parent),
+                "operation",
+                "service",
+                1.5,
+                "error"
+            )
+        );
+        let attrs: serde_json::Value = serde_json::from_str(&projected.attributes_json).unwrap();
+        assert_eq!(attrs["version"], 4);
+        assert_eq!(attrs["sequence"], 3);
+        assert!(attrs.get("timestamp_ns").is_none() && attrs.get("registry").is_none());
+        for (index, expected_ns) in [1_234_567u64, 2_345_678, 3_456_789].into_iter().enumerate() {
+            let raw: serde_json::Value = serde_json::from_slice(&retained[index].1).unwrap();
+            assert_eq!(raw["timestamp_ns"], expected_ns);
+            assert_ne!(expected_ns % 1_000_000, 0);
+        }
+        assert!(matches!(
+            request(&socket, &Request::Stop).unwrap(),
+            Reply::Stopped
+        ));
+        wait(&mut child.0);
+    }
+
+    #[test]
     fn direct_envelopes_skip_irrelevant_span_and_v4_observations_validate_raw() {
         let direct = serde_json::json!({"kind":"metric","timestamp_ms":1,"name":"name","value":1.0,"host":"host","slice":"slice","unit":"unit","pid":null,"labels_json":"{}"}).to_string();
         let IngestEnvelope::Metric(expected) =

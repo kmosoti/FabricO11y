@@ -41,6 +41,7 @@ mod production_ready;
 mod projection_ready;
 mod receipt_batch;
 mod settings;
+mod spindle_otel_mapping;
 mod table;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +90,8 @@ struct Cli {
 enum Commands {
     /// Compare caller-selected dependencies in two portable research views.
     Corpus(corpus::Args),
+    /// Inspect a selected semantic mapping of one retained Spindle record (JSON only).
+    SpindleOtelMapping(spindle_otel_mapping::Args),
     /// Look up features, tested scenarios, and scoped proof references offline.
     Guide(guide::GuideArgs),
     /// Inspect effective configuration as TOML or JSON without starting a daemon.
@@ -282,6 +285,9 @@ async fn run() -> Result<(), String> {
         OutputFormat::Json
     };
 
+    if let Commands::SpindleOtelMapping(args) = &cli.command {
+        return spindle_otel_mapping::run(args, format);
+    }
     if let Commands::Guide(args) = &cli.command {
         return guide::run(args, format);
     }
@@ -316,6 +322,7 @@ async fn run() -> Result<(), String> {
     match &cli.command {
         Commands::Guide(_)
         | Commands::Corpus(_)
+        | Commands::SpindleOtelMapping(_)
         | Commands::ProjectionReady(_)
         | Commands::ReceiptBatchReady(_)
         | Commands::ProductionReady(_)
