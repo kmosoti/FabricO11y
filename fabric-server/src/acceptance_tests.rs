@@ -4094,7 +4094,7 @@ fn private_handoff_digest(path: &Path) -> [u8; 32] {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
     );
     let mut digest = [0; 32];
-    for (index, pair) in bytes.chunks_exact(2).enumerate() {
+    for (index, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
         digest[index] = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
     }
     digest
