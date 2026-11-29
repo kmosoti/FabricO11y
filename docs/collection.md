@@ -193,6 +193,13 @@ sentinel is `{"kind":"unbounded"}`. For example:
 }
 ```
 
+GPU fields already present in each host snapshot are also projected into local
+metrics. The `gpu.memory.used` and `gpu.memory.total` metrics use `By`,
+`gpu.busy` uses `%`, and `gpu.temperature` uses `Cel`. Each point carries the
+sysfs `card` and `vendor` labels. An absent vendor file is represented by
+`unknown`. Unavailable fields and busy percentages outside the inclusive
+0–100 range are omitted. Measured zero is retained.
+
 ### Export selected host signals to Fabric Server
 
 The resident collector can send summaries from its existing Linux snapshots

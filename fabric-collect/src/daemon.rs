@@ -630,7 +630,7 @@ fn run_collect_cycle(
 }
 
 fn build_host_metrics(now_ms: i64, host: &str, snap: &HostSnapshot) -> Vec<MetricPoint> {
-    let mut pts = Vec::with_capacity(16 + snap.slices.len() * 2);
+    let mut pts = Vec::with_capacity(16 + snap.slices.len() * 2 + snap.gpus.len() * 4);
     let base = |name: &str, value: f64, slice: &str, unit: &str, pid: Option<u32>| MetricPoint {
         timestamp_ms: now_ms,
         name: name.to_owned(),
@@ -702,6 +702,41 @@ fn build_host_metrics(now_ms: i64, host: &str, snap: &HostSnapshot) -> Vec<Metri
             p.unit.as_deref().unwrap_or(&p.comm),
             Some(p.pid),
         ));
+    }
+    for gpu in &snap.gpus {
+        // These fields are already bounded by the sysfs reader. Keep the
+        // device identity in labels so metrics from multiple cards do not
+        // collapse into the same host-level series.
+        let labels_json = serde_json::json!({
+            "card": gpu.card,
+            "vendor": gpu.vendor,
+        })
+        .to_string();
+        let device = |name: &str, value: f64, unit: &str| MetricPoint {
+            timestamp_ms: now_ms,
+            name: name.to_owned(),
+            value,
+            host: host.to_owned(),
+            slice: "host".into(),
+            unit: unit.into(),
+            pid: None,
+            labels_json: labels_json.clone(),
+        };
+        if let Some(value) = gpu.vram_used_bytes {
+            pts.push(device("gpu.memory.used", value as f64, "By"));
+        }
+        if let Some(value) = gpu.vram_total_bytes {
+            pts.push(device("gpu.memory.total", value as f64, "By"));
+        }
+        if let Some(value) = gpu
+            .busy_pct
+            .filter(|value| value.is_finite() && (0.0..=100.0).contains(value))
+        {
+            pts.push(device("gpu.busy", value, "%"));
+        }
+        if let Some(value) = gpu.temperature_c.filter(|value| value.is_finite()) {
+            pts.push(device("gpu.temperature", value, "Cel"));
+        }
     }
     pts
 }
@@ -1670,6 +1705,121 @@ fn drain_telemetry_queues(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_snapshot_fields_project_with_device_labels_and_optional_values() {
+        let snapshot = HostSnapshot {
+            gpus: vec![
+                fabric_core::GpuDeviceStats {
+                    card: "card0".into(),
+                    vendor: "0x1002".into(),
+                    vram_used_bytes: Some(0),
+                    vram_total_bytes: Some(1024),
+                    busy_pct: Some(0.0),
+                    temperature_c: Some(0.0),
+                },
+                fabric_core::GpuDeviceStats {
+                    card: "card1".into(),
+                    vendor: "0x10de".into(),
+                    vram_used_bytes: Some(12),
+                    vram_total_bytes: None,
+                    busy_pct: Some(100.0),
+                    temperature_c: None,
+                },
+            ],
+            ..HostSnapshot::default()
+        };
+
+        let metrics = build_host_metrics(123, "node-a", &snapshot);
+        let gpu_metrics: Vec<_> = metrics
+            .iter()
+            .filter(|metric| metric.name.starts_with("gpu."))
+            .collect();
+        assert_eq!(gpu_metrics.len(), 6);
+        let expected_gpu_metrics: Vec<_> =
+            gpu_metrics.iter().map(|metric| (*metric).clone()).collect();
+        let mut ring = HotMetricRing::with_capacity_bytes(64 * 1024);
+        ring.push_batch(&expected_gpu_metrics);
+        let observed = ring.query_since(123);
+        assert_eq!(observed.len(), expected_gpu_metrics.len());
+        for expected in &expected_gpu_metrics {
+            assert!(
+                observed.contains(expected),
+                "ring omitted or changed {expected:?}"
+            );
+        }
+        for metric in gpu_metrics {
+            assert_eq!(metric.timestamp_ms, 123);
+            assert_eq!(metric.host, "node-a");
+            assert_eq!(metric.slice, "host");
+            assert_eq!(metric.pid, None);
+            let expected_labels = match metric.name.as_str() {
+                "gpu.memory.used" if metric.value == 0.0 => {
+                    serde_json::json!({"card": "card0", "vendor": "0x1002"})
+                }
+                "gpu.memory.total" => {
+                    serde_json::json!({"card": "card0", "vendor": "0x1002"})
+                }
+                "gpu.busy" if metric.value == 0.0 => {
+                    serde_json::json!({"card": "card0", "vendor": "0x1002"})
+                }
+                "gpu.temperature" => {
+                    serde_json::json!({"card": "card0", "vendor": "0x1002"})
+                }
+                "gpu.memory.used" if metric.value == 12.0 => {
+                    serde_json::json!({"card": "card1", "vendor": "0x10de"})
+                }
+                "gpu.busy" if metric.value == 100.0 => {
+                    serde_json::json!({"card": "card1", "vendor": "0x10de"})
+                }
+                _ => panic!("unexpected GPU metric: {metric:?}"),
+            };
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&metric.labels_json).unwrap(),
+                expected_labels
+            );
+        }
+        assert!(metrics.iter().any(|metric| {
+            metric.name == "gpu.memory.used" && metric.value == 0.0 && metric.unit == "By"
+        }));
+        assert!(metrics.iter().any(|metric| {
+            metric.name == "gpu.memory.total" && metric.value == 1024.0 && metric.unit == "By"
+        }));
+        assert!(metrics.iter().any(|metric| {
+            metric.name == "gpu.busy" && metric.value == 0.0 && metric.unit == "%"
+        }));
+        assert!(metrics.iter().any(|metric| {
+            metric.name == "gpu.busy" && metric.value == 100.0 && metric.unit == "%"
+        }));
+        assert!(metrics.iter().any(|metric| {
+            metric.name == "gpu.temperature" && metric.value == 0.0 && metric.unit == "Cel"
+        }));
+        assert!(metrics.iter().any(|metric| {
+            metric.name == "gpu.memory.used"
+                && metric.value == 12.0
+                && metric.labels_json == r#"{"card":"card1","vendor":"0x10de"}"#
+        }));
+        assert!(!metrics.iter().any(|metric| {
+            metric.name == "gpu.memory.total"
+                && serde_json::from_str::<serde_json::Value>(&metric.labels_json)
+                    .is_ok_and(|labels| labels["card"] == "card1")
+        }));
+        let mut out_of_range_snapshot = snapshot.clone();
+        out_of_range_snapshot.gpus[0].busy_pct = Some(-0.1);
+        out_of_range_snapshot.gpus[1].busy_pct = Some(100.1);
+        assert!(
+            !build_host_metrics(123, "node-a", &out_of_range_snapshot)
+                .iter()
+                .any(|metric| metric.name == "gpu.busy")
+        );
+        out_of_range_snapshot.gpus[0].busy_pct = Some(f64::NAN);
+        out_of_range_snapshot.gpus[1].busy_pct = None;
+        assert!(
+            !build_host_metrics(123, "node-a", &out_of_range_snapshot)
+                .iter()
+                .any(|metric| metric.name == "gpu.busy")
+        );
+    }
 
     /// Run alone in an owned, collected 512 MiB / no-swap test service.
     /// Isolates the real RSS guard's input to the shared branch with the other
