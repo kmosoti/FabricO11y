@@ -1174,7 +1174,12 @@ fn handle(
     let node = grant.node();
     let writer = grant.writer();
     let alert = grant.alert();
-    if alert.is_some() && !matches!(&request, Request::AlertInboxPage { .. }) {
+    if alert.is_some()
+        && !matches!(
+            &request,
+            Request::AlertInboxPage { .. } | Request::AlertInboxResume { .. }
+        )
+    {
         return Err("alert credential required for inbox only".into());
     }
     if writer.is_some()
@@ -1230,6 +1235,25 @@ fn handle(
                     version,
                     limit,
                     cursor,
+                )
+        }
+        Request::AlertInboxResume {
+            version,
+            limit,
+            checkpoint,
+        } => {
+            let (principal, provision) = alert.ok_or("alert credential required")?;
+            reads
+                .alert_inbox
+                .as_ref()
+                .ok_or("alert inbox disabled")?
+                .resume(
+                    grant.authority(),
+                    principal,
+                    provision,
+                    version,
+                    limit,
+                    checkpoint,
                 )
         }
         Request::AcceptPlan { body } => {

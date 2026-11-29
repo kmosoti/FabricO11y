@@ -1,7 +1,10 @@
 //! Opt-in, in-process journal owner and ephemeral authenticated page cursors.
-use crate::alert_journal::{AlertJournal, InboxEntry, IntentState, PagePosition};
+use crate::alert_journal::{
+    AlertJournal, InboxEntry, InboxPage, IntentState, JournalError, PagePosition,
+};
 use fabric::canonical::{
-    self, AlertInboxEntry, AlertLifecycle, AlertValidity, AlertWorkState, Response,
+    self, AlertInboxCheckpoint, AlertInboxEntry, AlertLifecycle, AlertValidity, AlertWorkState,
+    Response,
 };
 use fabric_alert::{Lifecycle, Sample, Validity};
 use fabric_ops::{
@@ -24,7 +27,7 @@ pub struct AlertReaderGrant {
     pub credential_file: std::path::PathBuf,
 }
 /// The caller retains the one journal owner and may share it with its in-process producer.
-/// This does not provide multi-process access or durable continuation across restart.
+/// This does not provide multi-process access or independently anchored backup continuity.
 pub struct AlertInboxConfig {
     pub provision_id: String,
     pub journal: Arc<Mutex<AlertJournal>>,
@@ -85,7 +88,19 @@ impl Operation for InboxOperation {
         shape: Shape::Unary,
     };
 }
-const OPERATIONS: &[Descriptor] = &[InboxOperation::DESCRIPTOR];
+struct ResumeOperation;
+impl Operation for ResumeOperation {
+    type Request = (u32, u32, AlertInboxCheckpoint);
+    type Response = Result<Response, String>;
+    const DESCRIPTOR: Descriptor = Descriptor {
+        protocol: "fabric.canonical",
+        protocol_version: 1,
+        operation: "alert_inbox_resume",
+        operation_version: 1,
+        shape: Shape::Unary,
+    };
+}
+const OPERATIONS: &[Descriptor] = &[InboxOperation::DESCRIPTOR, ResumeOperation::DESCRIPTOR];
 impl Runtime {
     pub fn new(config: AlertInboxConfig) -> Result<Self, String> {
         Ok(Self {
@@ -162,6 +177,94 @@ impl Runtime {
         let page = journal
             .read_inbox_page(authority, scope, position, limit)
             .map_err(|_| "alert inbox unavailable")?;
+        self.response(authority, principal, provision, version, page)
+    }
+    /// Reauthorize before this call; validate the exact persisted receipt under the
+    /// same owner lock that captures the new frontier and reads its first page.
+    pub fn resume(
+        &self,
+        authority: &str,
+        principal: &str,
+        provision: &str,
+        version: u32,
+        limit: u32,
+        checkpoint: AlertInboxCheckpoint,
+    ) -> Result<Response, String> {
+        let operation = Registry::new(OPERATIONS)
+            .map_err(|_| "alert operation registry")?
+            .negotiate::<ResumeOperation>("fabric.canonical", 1, "alert_inbox_resume", version)
+            .map_err(|_| "unsupported alert operation")?;
+        operation.call(
+            (version, limit, checkpoint),
+            |(version, limit, checkpoint)| {
+                if !(1..=4).contains(&limit) || provision != self.provision_id {
+                    return Err("invalid alert inbox request".into());
+                }
+                if checkpoint.ordinal == 0
+                    || checkpoint.event_id.len() > 128
+                    || checkpoint.event_id.is_empty()
+                {
+                    return Ok(Response::AlertInboxResumeGap);
+                }
+                let journal = self.journal.try_lock().map_err(|_| "alert inbox busy")?;
+                let scope = &journal.provision().scope;
+                let anchor = match journal.read_page(
+                    authority,
+                    scope,
+                    Some(PagePosition {
+                        through: checkpoint.ordinal,
+                        after: checkpoint.ordinal - 1,
+                    }),
+                    1,
+                ) {
+                    Ok(page) => page,
+                    Err(JournalError::Invalid) => return Ok(Response::AlertInboxResumeGap),
+                    Err(_) => return Err("alert inbox unavailable".into()),
+                };
+                let entry = &anchor.entries[0];
+                if entry.receipt.event_id != checkpoint.event_id
+                    || entry.receipt_sha256 != checkpoint.receipt_sha256
+                {
+                    return Ok(Response::AlertInboxResumeGap);
+                }
+                let current = journal
+                    .read_page(authority, scope, None, 1)
+                    .map_err(|_| "alert inbox unavailable")?
+                    .through;
+                if current < checkpoint.ordinal {
+                    return Ok(Response::AlertInboxResumeGap);
+                }
+                let page = if current == checkpoint.ordinal {
+                    InboxPage {
+                        through: current,
+                        entries: Vec::new(),
+                        next: None,
+                    }
+                } else {
+                    journal
+                        .read_inbox_page(
+                            authority,
+                            scope,
+                            Some(PagePosition {
+                                through: current,
+                                after: checkpoint.ordinal,
+                            }),
+                            limit,
+                        )
+                        .map_err(|_| "alert inbox unavailable")?
+                };
+                self.response(authority, principal, provision, version, page)
+            },
+        )
+    }
+    fn response(
+        &self,
+        authority: &str,
+        principal: &str,
+        provision: &str,
+        version: u32,
+        page: InboxPage,
+    ) -> Result<Response, String> {
         let next_cursor = if let Some(p) = page.next {
             let c = Cursor {
                 version,
@@ -211,6 +314,7 @@ fn alert_entry(entry: InboxEntry) -> AlertInboxEntry {
         event_id: receipt.event_id,
         intent_id: receipt.intent_id,
         ordinal: receipt.version,
+        receipt_sha256: entry.event.receipt_sha256,
         source_frontier: input.frontier,
         evaluation_time: input.time,
         lifecycle: match receipt.decision.lifecycle {

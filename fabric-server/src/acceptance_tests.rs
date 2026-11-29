@@ -1524,7 +1524,7 @@ fn alert_inbox_native_cursor_is_scoped_and_freezes_frontier() {
         exchange(&address, "alice-alert-secret-for-test", &Request::Progress),
         Response::Error { .. }
     ));
-    let second_id = match exchange(
+    let (second_id, checkpoint) = match exchange(
         &address,
         "alice-alert-secret-for-test",
         &request(Some(cursor.clone())),
@@ -1537,7 +1537,14 @@ fn alert_inbox_native_cursor_is_scoped_and_freezes_frontier() {
         } => {
             assert_eq!(entries.len(), 1);
             assert_eq!(entries[0].ordinal, 2);
-            entries[0].event_id.clone()
+            (
+                entries[0].event_id.clone(),
+                canonical::AlertInboxCheckpoint {
+                    ordinal: entries[0].ordinal,
+                    event_id: entries[0].event_id.clone(),
+                    receipt_sha256: entries[0].receipt_sha256,
+                },
+            )
         }
         other => panic!("unexpected {other:?}"),
     };
@@ -1554,6 +1561,33 @@ fn alert_inbox_native_cursor_is_scoped_and_freezes_frontier() {
     assert_eq!(local.through, 3);
     assert_eq!(local.entries[0].event.receipt.event_id, first_id);
     assert_eq!(local.entries[1].event.receipt.event_id, second_id);
+    // A checkpoint from another provision, even under the same server authority,
+    // must not be accepted as an anchor for this journal.
+    let mut foreign_provision = journal.lock().unwrap().provision().clone();
+    foreign_provision.scope = "foreign-alerts".into();
+    let mut foreign =
+        AlertJournal::open(&root.path().join("foreign-journal"), foreign_provision).unwrap();
+    for n in 0..2 {
+        foreign
+            .apply(
+                &authority,
+                "foreign-alerts",
+                &format!("foreign-{n}"),
+                n,
+                input(n + 1),
+            )
+            .unwrap();
+    }
+    let foreign_page = foreign
+        .read_page(&authority, "foreign-alerts", None, 2)
+        .unwrap();
+    let foreign_entry = &foreign_page.entries[1];
+    let foreign_checkpoint = canonical::AlertInboxCheckpoint {
+        ordinal: foreign_entry.receipt.version,
+        event_id: foreign_entry.receipt.event_id.clone(),
+        receipt_sha256: foreign_entry.receipt_sha256,
+    };
+    drop(foreign);
     let server = Server::open_with_alert_inbox(
         config,
         AlertInboxConfig {
@@ -1574,6 +1608,51 @@ fn alert_inbox_native_cursor_is_scoped_and_freezes_frontier() {
         ),
         Response::Error { .. }
     ));
+    let resume = |checkpoint| Request::AlertInboxResume {
+        version: 1,
+        limit: 1,
+        checkpoint,
+    };
+    let mut bad_digest = checkpoint.clone();
+    bad_digest.receipt_sha256[0] ^= 1;
+    let mut bad_event = checkpoint.clone();
+    bad_event.event_id.push('x');
+    let mut absent = checkpoint.clone();
+    absent.ordinal = 4;
+    for bad in [bad_digest, bad_event, absent, foreign_checkpoint] {
+        assert!(matches!(
+            exchange(&address, "alice-alert-secret-for-test", &resume(bad)),
+            Response::AlertInboxResumeGap
+        ));
+    }
+    for credential in [READER, NODE, WRITER] {
+        assert!(matches!(
+            exchange(&address, credential, &resume(checkpoint.clone())),
+            Response::Error { .. }
+        ));
+    }
+    let latest = match exchange(&address, "alice-alert-secret-for-test", &resume(checkpoint)) {
+        Response::AlertInboxPage {
+            through: 3,
+            entries,
+            next_cursor: None,
+            ..
+        } => {
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].ordinal, 3);
+            assert_eq!(entries[0].event_id, local.entries[2].event.receipt.event_id);
+            canonical::AlertInboxCheckpoint {
+                ordinal: entries[0].ordinal,
+                event_id: entries[0].event_id.clone(),
+                receipt_sha256: entries[0].receipt_sha256,
+            }
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(
+        matches!(exchange(&address, "alice-alert-secret-for-test", &resume(latest)),
+        Response::AlertInboxPage { through: 3, entries, next_cursor: None, .. } if entries.is_empty())
+    );
     stop.store(true, Ordering::SeqCst);
     task.join().unwrap();
 }

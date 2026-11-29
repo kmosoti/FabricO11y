@@ -322,6 +322,11 @@ pub enum Request {
         limit: u32,
         cursor: Option<String>,
     },
+    AlertInboxResume {
+        version: u32,
+        limit: u32,
+        checkpoint: AlertInboxCheckpoint,
+    },
     RevokePlanCursors {
         scope: PlanScope,
     },
@@ -408,12 +413,23 @@ pub enum AlertWorkState {
     Uncertain,
 }
 
+/// Exact receipt checkpoint supplied by an authenticated alert reader.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlertInboxCheckpoint {
+    pub ordinal: u64,
+    pub event_id: String,
+    pub receipt_sha256: [u8; 32],
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AlertInboxEntry {
     pub event_id: String,
     pub intent_id: Option<String>,
     pub ordinal: u64,
+    /// SHA-256 of the exact persisted receipt bytes.
+    pub receipt_sha256: [u8; 32],
     pub source_frontier: u64,
     pub evaluation_time: u64,
     pub lifecycle: AlertLifecycle,
@@ -449,6 +465,7 @@ pub enum Response {
         entries: Vec<AlertInboxEntry>,
         next_cursor: Option<String>,
     },
+    AlertInboxResumeGap,
     PlanCursorsRevoked,
     PlanSubscribed {
         subscription: String,

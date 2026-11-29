@@ -265,9 +265,15 @@ principals and that provision. The ordinary `Server::open` does not enable
 polling. A page freezes the event frontier; work state is sampled per page.
 A nonblocking owner lock refuses contention. Cursors are authenticated with a
 server-only, process-lifetime key, expire after five minutes, and cannot be
-resumed after server restart. Consumers must start a new bounded poll and use
-stable event IDs for reconciliation. This interface does not provide a
-multi-process journal reader or a durable reconnect watermark.
+resumed after server restart. An authenticated reader can resume after an
+explicit last-read checkpoint containing its ordinal, event ID and digest of
+the exact stored receipt. A missing or mismatched checkpoint returns a
+scope-neutral resume gap; a verified checkpoint fixes a new frontier. An
+anchor alone cannot detect a rollback to a backup that still contains that
+anchor, or prove that no later event was lost. Without a retained checkpoint,
+the consumer must start a new bounded poll and reconcile. This interface does
+not provide a multi-process journal reader or an independently anchored backup
+continuity guarantee.
 
 ```mermaid
 flowchart LR
