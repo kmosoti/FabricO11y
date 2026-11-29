@@ -107,8 +107,10 @@ batch. Cancellation uses a separate authorized connection within the connection 
 and leaves the query slot occupied until cleanup. The server continues to accept
 canonical custody and authenticated readback within the effective connection
 cap. Once pressure clears, the Parquet projector resumes at its committed
-checkpoint. Greptime-backed custody, including pending writes and verification,
-continues under the existing backend contract.
+checkpoint when its normal admission checks pass. In baseline SQLite mode, it
+also waits for foreground canonical activity to leave a 25 ms quiet interval, as
+described under Storage. Greptime-backed custody, including pending writes and
+verification, continues under the existing backend contract.
 
 ## Storage, verification, and recovery
 
@@ -152,10 +154,22 @@ shared run UUID establish correlation, not causation.
 The receiver's SQLite ledger uses a persistent rollback journal with EXTRA
 synchronization. Quota accounting includes the retained journal and recovery
 reserve. Baseline reads and writes share a fair admission queue and one SQLite
-connection; Parquet publication runs after releasing it. Native engine reads use a
-separate read connection so an engine write does not hold their application lock.
-The ledger quota bounds its local files. Provision native engine data and WAL
-capacity separately when using `engine_endpoint`.
+connection. The background projector uses nonblocking admission and connection
+acquisition, and attempts replay after the canonical activity counter is idle
+with no generation change for one 25 ms quiet interval. It rechecks activity
+after each acquisition. A replay is bounded to 8,192 rows or 8 MiB; the projector
+releases both storage guards before publishing rows to Parquet.
+
+Continuous foreground canonical activity can keep the analytical projection
+behind while the canonical ledger remains authoritative and original-byte
+readback remains on the normal custody path, subject to its existing 500 ms
+admission deadline. The projector catches up when it obtains a quiet interval;
+there is no maximum projection-lag guarantee. A foreground call that starts
+after the final idle observation may wait behind the single bounded replay that
+has already started. Native engine reads use a separate read connection so an
+engine write does not hold their application lock. The ledger quota bounds its
+local files. Provision native engine data and WAL capacity separately when using
+`engine_endpoint`.
 
 ## Fabric Server self-observability
 

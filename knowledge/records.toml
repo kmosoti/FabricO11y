@@ -647,3 +647,14 @@ status = "observed"
 date = 2026-11-28
 added_by = "agent"
 human_ratified = false
+
+[[records]]
+id = "O-0310"
+source_path = "knowledge/observations/O-0310-foreground-projector-scheduling.md"
+title = "Foreground-aware canonical projection scheduling"
+type = "observation"
+status = "observed"
+date = 2026-11-28
+added_by = "agent"
+human_ratified = false
+related = ["D-0010", "O-0182"]
