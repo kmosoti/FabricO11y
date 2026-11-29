@@ -1906,16 +1906,17 @@ fn alert_inbox_real_serve_config_and_cli_process() {
     for writer in &config.decision_writers {
         common.push_str(&format!("[[decision_writers]]\nwriter = {}\nscope = {}\norigin = {}\nproducer = {}\ncredential_file = {}\n", serde_json::to_string(&writer.writer).unwrap(), serde_json::to_string(&writer.scope).unwrap(), serde_json::to_string(&writer.origin).unwrap(), serde_json::to_string(&writer.producer).unwrap(), quote(&writer.credential_file)));
     }
-    let inbox = |path: &Path| {
+    let inbox = |path: &Path, principal: &str, credential: &Path| {
         format!(
-            "[alert_inbox]\njournal_path = {}\nprovision_id = \"journal-1\"\n[alert_inbox.provision]\nversion = 1\nauthority = {}\nscope = \"alerts\"\ncapacity = 8\n[alert_inbox.provision.rule]\nrule_id = [{}]\ninstance_id = [{}]\nrevision = 1\nprofile = [{}]\nsource = [{}]\ndirection = \"Above\"\ntrigger = 10\nrecovery = 5\nfiring_hold = 2\nrecovery_hold = 2\n[[alert_inbox.readers]]\nprincipal = \"alice\"\ncredential_file = {}\n",
+            "[alert_inbox]\njournal_path = {}\nprovision_id = \"journal-1\"\n[alert_inbox.provision]\nversion = 1\nauthority = {}\nscope = \"alerts\"\ncapacity = 8\n[alert_inbox.provision.rule]\nrule_id = [{}]\ninstance_id = [{}]\nrevision = 1\nprofile = [{}]\nsource = [{}]\ndirection = \"Above\"\ntrigger = 10\nrecovery = 5\nfiring_hold = 2\nrecovery_hold = 2\n[[alert_inbox.readers]]\nprincipal = {}\ncredential_file = {}\n",
             quote(path),
             serde_json::to_string(&authority).unwrap(),
             bytes(1, 16),
             bytes(2, 16),
             bytes(3, 32),
             bytes(4, 32),
-            quote(&alert_credential)
+            serde_json::to_string(principal).unwrap(),
+            quote(credential)
         )
     };
     let config_path = root.path().join("server.toml");
@@ -1969,7 +1970,14 @@ fn alert_inbox_real_serve_config_and_cli_process() {
         .is_err()
     );
     drop(normal);
-    fs::write(&config_path, format!("{common}{}", inbox(&journal_path))).unwrap();
+    fs::write(
+        &config_path,
+        format!(
+            "{common}{}",
+            inbox(&journal_path, "alice", &alert_credential)
+        ),
+    )
+    .unwrap();
     let mut serving = launch(&config_path, Stdio::null());
     assert!(
         matches!(wait_ready(&mut serving, ALERT_SECRET, &Request::AlertInboxPageBound { limit: 1 }),
@@ -2151,6 +2159,35 @@ fn alert_inbox_real_serve_config_and_cli_process() {
         reader.join().unwrap();
     }
     drop(serving);
+
+    let replacement = root.path().join("replacement-alert-reader");
+    const REPLACEMENT_SECRET: &str = "replacement-process-alert-reader-secret";
+    fs::write(&replacement, REPLACEMENT_SECRET).unwrap();
+    fs::set_permissions(&replacement, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(
+        &config_path,
+        format!("{common}{}", inbox(&journal_path, "bob", &replacement)),
+    )
+    .unwrap();
+    let mut renewed = launch(&config_path, Stdio::null());
+    let request = Request::AlertInboxPageBound { limit: 1 };
+    assert!(matches!(
+        wait_ready(&mut renewed, REPLACEMENT_SECRET, &request),
+        Response::AlertInboxPageBound { principal, entries, .. }
+            if principal == "bob" && entries.len() == 1 && entries[0].event_id == event_ids[0]
+    ));
+    assert!(
+        canonical::exchange(
+            &config.listen,
+            ALERT_SECRET,
+            &request,
+            Instant::now() + Duration::from_secs(1),
+        )
+        .is_err(),
+        "revoked alert credential was accepted after restart"
+    );
+    drop(renewed);
+
     // A pre-existing empty regular file is not a provisioned journal.
     let empty = root.path().join("empty-journal");
     fs::create_dir(&empty).unwrap();
@@ -2171,7 +2208,14 @@ fn alert_inbox_real_serve_config_and_cli_process() {
             serde_json::to_string(&refused_address).unwrap()
         ),
     );
-    fs::write(&config_path, format!("{empty_common}{}", inbox(&empty))).unwrap();
+    fs::write(
+        &config_path,
+        format!(
+            "{empty_common}{}",
+            inbox(&empty, "alice", &alert_credential)
+        ),
+    )
+    .unwrap();
     let mut refused = launch(&config_path, Stdio::piped());
     assert!(!wait_exit(&mut refused.0, Duration::from_secs(10)).success());
     let mut stderr = String::new();
