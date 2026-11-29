@@ -11,6 +11,27 @@ use std::{
 };
 use xtask::collection_lab::{RESOURCE_WORKLOADS, config, daemon, rss_bytes};
 
+#[derive(serde::Serialize)]
+struct RssReadings {
+    rss_before: memory_peak::Reading,
+    rss_at_full: memory_peak::Reading,
+    collector_rss_with_slow_clients: memory_peak::Reading,
+}
+
+fn rss_readings(before: u64, at_full: u64, collector: u64) -> RssReadings {
+    RssReadings {
+        // rss_bytes() either parsed these snapshots or terminated the run.
+        rss_before: memory_peak::Reading::Available(before),
+        rss_at_full: memory_peak::Reading::Available(at_full),
+        // The collector status uses zero when its own proc read failed.
+        collector_rss_with_slow_clients: if collector == 0 {
+            memory_peak::Reading::Unavailable
+        } else {
+            memory_peak::Reading::Available(collector)
+        },
+    }
+}
+
 fn parse_args(
     args: &[String],
 ) -> Result<
@@ -263,19 +284,26 @@ fn main() {
             .filter(|(_, accepted)| *accepted)
             .map(|(n, _)| *n)
             .collect();
-        reports.push(serde_json::json!({"case":case,"slots":slots,"record_capacity":width,
+        let mut report = serde_json::json!({"case":case,"slots":slots,"record_capacity":width,
             "producers":producers,"reserved_payload_bytes":slots*width,"retained_encoded_bytes":payload_bytes,
-            "unused_payload_bytes":slots*width-payload_bytes,"rss_before":before,"rss_at_full":rss,
+            "unused_payload_bytes":slots*width-payload_bytes,
             "setup_ns":setup_ns,"outage_phase_ns":outage_ns,"recovery_flush_ns":flush_ns,
             "all_call_p50_ns":timing[(timing.len()*50).div_ceil(100)-1].0,
             "all_call_p99_ns":timing[(timing.len()*99).div_ceil(100)-1].0,
             "accepted_call_p50_ns":admitted_timing[(admitted_timing.len()*50).div_ceil(100)-1],
             "accepted_call_p99_ns":admitted_timing[(admitted_timing.len()*99).div_ceil(100)-1],
             "calls":timing.len(),"contended":contended,"collector_queue_bytes_with_slow_clients":collector.queue_bytes,
-            "collector_rss_with_slow_clients":collector.process_resident_bytes,
             "daemon_lifetime_peak_rss_bytes":daemon_peak_rss,
             "cgroup_resource_measurements":cgroup_metrics,
-            "storage_bytes":store.disk_bytes().unwrap()}));
+            "storage_bytes":store.disk_bytes().unwrap()});
+        let readings =
+            serde_json::to_value(rss_readings(before, rss, collector.process_resident_bytes))
+                .unwrap();
+        report
+            .as_object_mut()
+            .unwrap()
+            .extend(readings.as_object().unwrap().clone());
+        reports.push(report);
     }
     let harness_peak_rss = memory_peak::process_rss(std::process::id());
     let cgroup_peak = memory_peak::visible_cgroup();
@@ -291,6 +319,26 @@ fn main() {
 #[cfg(test)]
 mod selector_tests {
     use super::*;
+
+    #[test]
+    fn measured_rss_fields_preserve_values_and_collector_unavailability() {
+        assert_eq!(
+            serde_json::to_value(rss_readings(10, 20, 30)).unwrap(),
+            serde_json::json!({
+                "rss_before": {"state":"available", "bytes":10},
+                "rss_at_full": {"state":"available", "bytes":20},
+                "collector_rss_with_slow_clients": {"state":"available", "bytes":30}
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(rss_readings(0, 20, 0)).unwrap(),
+            serde_json::json!({
+                "rss_before": {"state":"available", "bytes":0},
+                "rss_at_full": {"state":"available", "bytes":20},
+                "collector_rss_with_slow_clients": {"state":"unavailable"}
+            })
+        );
+    }
 
     #[test]
     fn defaults_to_all_existing_workloads() {

@@ -727,7 +727,25 @@ fn collection_sample_metrics(stdout: &[u8]) -> Option<std::collections::BTreeMap
     let workload = report["workloads"].as_array()?.first()?.as_object()?;
     let mut metrics = std::collections::BTreeMap::new();
     for (name, value) in workload {
+        if matches!(
+            name.as_str(),
+            "rss_before" | "rss_at_full" | "collector_rss_with_slow_clients"
+        ) {
+            continue;
+        }
         if let Some(value) = value.as_u64() {
+            metrics.insert(format!("workload.{name}"), value);
+        }
+    }
+    for name in [
+        "rss_before",
+        "rss_at_full",
+        "collector_rss_with_slow_clients",
+    ] {
+        if let Some(reading) = workload.get(name)
+            && reading["state"] == "available"
+            && let Some(value) = reading["bytes"].as_u64()
+        {
             metrics.insert(format!("workload.{name}"), value);
         }
     }
@@ -1308,6 +1326,9 @@ mod collection_tests {
                 "passed": true,
                 "workloads": [{
                     "calls": value,
+                    "rss_before": {"state":"available", "bytes":value},
+                    "rss_at_full": {"state":"available", "bytes":value + 1},
+                    "collector_rss_with_slow_clients": {"state":"available", "bytes":value + 2},
                     "cgroup_resource_measurements": {
                         "cgroup_cpu_time_ns": {
                             "delta": {"state":"available", "value":value}
@@ -1330,6 +1351,33 @@ mod collection_tests {
         ];
         let summary = super::collection_metric_summary(&repetitions, directory.path()).unwrap();
         assert_eq!(summary["workload.calls"]["samples"], serde_json::json!([7]));
+        assert_eq!(
+            summary["workload.rss_before"]["samples"],
+            serde_json::json!([7])
+        );
+        assert_eq!(
+            summary["workload.rss_at_full"]["samples"],
+            serde_json::json!([8])
+        );
+        assert_eq!(
+            summary["workload.collector_rss_with_slow_clients"]["samples"],
+            serde_json::json!([9])
+        );
+        let unavailable = serde_json::json!({"workloads":[{
+            "rss_before":{"state":"unavailable", "bytes":42},
+            "rss_at_full":{"state":"available", "bytes":"42"},
+            "collector_rss_with_slow_clients":42,
+            "cgroup_resource_measurements": {
+                "cgroup_cpu_time_ns": {"delta":{"state":"available", "value":7}},
+                "cgroup_io_stat_write_bytes_by_device": {"delta":{"state":"available", "devices":{"8:0":7}}}
+            }
+        }]})
+        .to_string();
+        let extracted = super::collection_sample_metrics(unavailable.as_bytes()).unwrap();
+        assert!(!extracted.contains_key("workload.rss_before"));
+        assert!(!extracted.contains_key("workload.rss_at_full"));
+        assert!(!extracted.contains_key("workload.collector_rss_with_slow_clients"));
+        assert_eq!(extracted.get("workload.cgroup_cpu_time_ns.delta"), Some(&7));
         assert_eq!(
             summary["workload.cgroup_cpu_time_ns.delta"]["samples"],
             serde_json::json!([7])
