@@ -502,6 +502,7 @@ mod tests {
         }
         for headers in [
             "Host: example.test\r\n",
+            "Host: example.test\r\nOrigin: https://wrong.test\r\n",
             "Host: wrong.test\r\nOrigin: https://example.test\r\n",
         ] {
             let mut stream = UnixStream::connect(&path).await.unwrap();
