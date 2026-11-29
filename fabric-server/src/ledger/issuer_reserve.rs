@@ -6,11 +6,9 @@
 //! This module deliberately does not mutate SQLite state: a missing reserve
 //! after release is the durable fail-closed signal for issuer admission.
 
-#[cfg(test)]
-use rustix::fs::AtFlags;
 use rustix::{
     fd::AsFd,
-    fs::{self, FallocateFlags, FileType, Mode, OFlags},
+    fs::{self, AtFlags, FallocateFlags, FileType, Mode, OFlags},
     io::Errno,
     process,
 };
@@ -52,14 +50,12 @@ pub(crate) enum Error {
         allocated_bytes: u64,
         required_after_bytes: u64,
     },
-    #[cfg(test)]
     ReleasedButUncertain {
         operation: &'static str,
         errno: Option<Errno>,
         free_before_bytes: u64,
         free_after_bytes: Option<u64>,
     },
-    #[cfg(test)]
     ReleasedButInsufficient {
         released_bytes: u64,
         required_release_bytes: u64,
@@ -83,7 +79,6 @@ impl fmt::Display for Error {
                 f,
                 "reserve release cannot meet floor: free={free_bytes} allocated={allocated_bytes} required={required_after_bytes}"
             ),
-            #[cfg(test)]
             Self::ReleasedButUncertain {
                 operation,
                 errno,
@@ -93,7 +88,6 @@ impl fmt::Display for Error {
                 f,
                 "reserve was unlinked but release is uncertain during {operation}: errno={errno:?} free_before={free_before_bytes} free_after={free_after_bytes:?}"
             ),
-            #[cfg(test)]
             Self::ReleasedButInsufficient {
                 released_bytes,
                 required_release_bytes,
@@ -110,7 +104,6 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg(test)]
 pub(crate) struct ReleaseEvidence {
     pub free_before_bytes: u64,
     pub free_after_bytes: u64,
@@ -121,7 +114,7 @@ fn io(operation: &'static str, errno: Errno) -> Error {
     Error::Io { operation, errno }
 }
 
-fn free_bytes(directory: BorrowedFd<'_>) -> Result<u64, Error> {
+pub(super) fn free_bytes(directory: BorrowedFd<'_>) -> Result<u64, Error> {
     let stats = fs::fstatvfs(directory).map_err(|errno| io("statvfs owner directory", errno))?;
     available_bytes(stats.f_bavail, stats.f_frsize, stats.f_bsize)
 }
@@ -340,8 +333,8 @@ pub(crate) fn verify(
     Ok(file)
 }
 
-/// Release the entire reserve file before the raw SQLite transaction. The
-/// caller must account for database growth, actual journal capacity, metadata,
+/// Release the entire reserve file, before committing the raw transaction.
+/// The caller must account for database growth, journal capacity, metadata,
 /// and post-write floor in `required_after_bytes`; the `minimum_release_bytes`
 /// check is only an observed filesystem delta, not a durability guarantee.
 ///
@@ -349,7 +342,6 @@ pub(crate) fn verify(
 /// `ReleasedButUncertain` or `ReleasedButInsufficient`, so the caller can keep
 /// issuer writes disabled. The file descriptor is closed before `statvfs` to
 /// ensure an unlinked ext4 inode has released its allocated blocks.
-#[cfg(test)]
 pub(crate) fn release_for_raw(
     directory: BorrowedFd<'_>,
     database: BorrowedFd<'_>,
@@ -746,5 +738,119 @@ mod tests {
             verify(dir.as_fd(), db.as_fd(), &id),
             Err(Error::Missing)
         ));
+    }
+
+    #[test]
+    #[ignore = "requires guarded private ext4/FUSE capacity filesystem"]
+    fn staged_canonical_batch_can_spend_reserved_capacity_and_survive_restart() {
+        use crate::{issuer_config::IssuerProvision, ledger::Ledger};
+        use fabric::{
+            canonical::{ForwardRecord, MAX_BATCH_BYTES},
+            observation::{self, Data, Identity, ObservationV3},
+        };
+
+        let mount = std::env::var_os("FABRIC_ISSUER_BOUNDED_MOUNT")
+            .map(std::path::PathBuf::from)
+            .expect("explicit bounded filesystem mount");
+        assert_private_bounded_mount(&mount);
+        let root = tempfile::Builder::new()
+            .prefix("issuer-raw-commit-")
+            .tempdir_in(&mount)
+            .unwrap();
+        let ledger_path = root.path().join("ledger");
+        let quota = 32 * 1024 * 1024;
+        let provision = IssuerProvision {
+            restore_epoch: 1,
+            policy_sha256: [7; 32],
+            physical_reserve_bytes: 512 * 1024,
+            aggregate_bytes: 1024 * 1024,
+            scopes: Vec::new(),
+            rosters: Vec::new(),
+        };
+        let mut ledger = Ledger::open(&ledger_path, quota).unwrap();
+        ledger.provision_issuer(&provision, &[]).unwrap();
+        let reserve_path = reserve_path(&ledger_path);
+        let reserve_metadata = stdfs::metadata(&reserve_path).unwrap();
+        assert!(reserve_metadata.blocks() * 512 >= provision.physical_reserve_bytes);
+        let batch = |start| -> Vec<ForwardRecord> {
+            (start..start + 8)
+                .map(|source_id| {
+                    let raw = serde_json::to_string(&ObservationV3 {
+                        version: observation::VERSION_V3,
+                        registry: observation::REGISTRY_V3.into(),
+                        context: fabric::run::RunContext {
+                            run_id: "aaaa0000-0000-0000-0000-000000000001".into(),
+                        },
+                        identity: Identity {
+                            producer: "raw-pressure".into(),
+                            generation: "fixture".into(),
+                            sequence: source_id,
+                        },
+                        timestamp_ns: source_id,
+                        resource: "local".into(),
+                        data: Data::JsonLog {
+                            fields: [("payload".into(), "x".repeat(32_000).into())]
+                                .into_iter()
+                                .collect(),
+                        },
+                    })
+                    .unwrap();
+                    ForwardRecord { source_id, raw }
+                })
+                .collect()
+        };
+        let first = batch(1);
+        let pending = batch(9);
+        let bytes: usize = pending.iter().map(|record| record.raw.len()).sum();
+        assert!((MAX_BATCH_BYTES - 8192..=MAX_BATCH_BYTES).contains(&bytes));
+        assert_eq!(ledger.ingest("raw-pressure", &first).unwrap(), 8);
+        assert!(reserve_path.is_file());
+
+        let directory = open_dir(root.path());
+        let filler = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(root.path().join("filler.bin"))
+            .unwrap();
+        let stats = fs::fstatvfs(&directory).unwrap();
+        let block = stats.f_frsize.max(1);
+        let mut offset = 0;
+        for _ in 0..17 {
+            let available = free_bytes(directory.as_fd()).unwrap();
+            let length = available.saturating_sub(160 * 1024).min(4 * 1024 * 1024) / block * block;
+            if length == 0 {
+                break;
+            }
+            assert!(offset + length <= 64 * 1024 * 1024);
+            fs::fallocate(&filler, FallocateFlags::empty(), offset, length).unwrap();
+            offset += length;
+        }
+        filler.sync_all().unwrap();
+        assert!(offset > 0 && filler.metadata().unwrap().blocks() * 512 >= offset);
+        drop(filler);
+        let before = free_bytes(directory.as_fd()).unwrap();
+        assert!((64 * 1024..=192 * 1024).contains(&before));
+        assert_eq!(ledger.ingest("raw-pressure", &first).unwrap(), 8);
+        assert!(ledger.ingest("raw-pressure", &pending[1..]).is_err());
+        assert_eq!(ledger.frontiers().unwrap()["raw-pressure"], 8);
+        assert!(reserve_path.is_file());
+        assert_eq!(ledger.ingest("raw-pressure", &pending).unwrap(), 16);
+        assert!(!reserve_path.exists());
+        let after = free_bytes(directory.as_fd()).unwrap();
+        assert!(after > before);
+        println!("raw_commit bytes={bytes} free_before={before} free_after={after}");
+
+        drop(ledger);
+        let mut reopened = Ledger::open(&ledger_path, quota).unwrap();
+        reopened.provision_issuer(&provision, &[]).unwrap();
+        assert!(!reserve_path.exists());
+        assert_eq!(reopened.frontiers().unwrap()["raw-pressure"], 16);
+        assert_eq!(reopened.ingest("raw-pressure", &pending).unwrap(), 16);
+        let recovered = reopened.read("raw-pressure", 8, 16, 8).unwrap();
+        assert_eq!(recovered.len(), pending.len());
+        for (retained, source) in recovered.iter().zip(pending) {
+            assert_eq!(retained.source_id, source.source_id);
+            assert_eq!(retained.raw, source.raw);
+        }
     }
 }

@@ -166,10 +166,7 @@ fn activation(tx: &Transaction<'_>) -> Result<Option<Activation>, String> {
     .map_err(err)
 }
 
-fn verify_reserve(
-    tx: &Transaction<'_>,
-    directory: &std::os::fd::OwnedFd,
-) -> Result<std::fs::File, String> {
+fn reserve_identity(tx: &Transaction<'_>) -> Result<super::issuer_reserve::Identity, String> {
     let Some(active) = activation(tx)? else {
         return Err("issuer raw reserve unavailable; new commits refused".into());
     };
@@ -200,20 +197,73 @@ fn verify_reserve(
     if identity.capacity_bytes != active.reserve {
         return Err("issuer raw reserve unavailable; new commits refused".into());
     }
-    let database = std::fs::File::from(
-        rustix::fs::openat(
-            directory,
-            "canonical.sqlite",
-            rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::CLOEXEC
-                | rustix::fs::OFlags::NONBLOCK,
-            rustix::fs::Mode::empty(),
-        )
-        .map_err(|_| "issuer raw reserve unavailable; new commits refused".to_owned())?,
-    );
+    Ok(identity)
+}
+
+fn open_reserve_database(directory: &std::os::fd::OwnedFd) -> Result<std::fs::File, String> {
+    rustix::fs::openat(
+        directory,
+        "canonical.sqlite",
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC
+            | rustix::fs::OFlags::NONBLOCK,
+        rustix::fs::Mode::empty(),
+    )
+    .map(std::fs::File::from)
+    .map_err(|_| "issuer raw reserve unavailable; new commits refused".to_owned())
+}
+
+fn verify_reserve(
+    tx: &Transaction<'_>,
+    directory: &std::os::fd::OwnedFd,
+) -> Result<std::fs::File, String> {
+    let identity = reserve_identity(tx)?;
+    let database = open_reserve_database(directory)?;
     super::issuer_reserve::verify(directory.as_fd(), database.as_fd(), &identity)
         .map_err(|_| "issuer raw reserve unavailable; new commits refused".to_owned())
+}
+
+/// A fully staged new raw batch may take the one-shot physical reserve before
+/// COMMIT. Prefix retries and rejected staging never reach this point.
+/// The owner's lock serializes this with issuance. Other filesystem writers
+/// can still race the observed free space; SQLite remains the custody verdict.
+pub(super) fn ensure_raw_commit_headroom(
+    tx: &Transaction<'_>,
+    directory: &std::os::fd::OwnedFd,
+) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+
+    const REFUSAL: &str = "canonical raw commit lacks physical headroom";
+    let database = open_reserve_database(directory).map_err(|_| REFUSAL)?;
+    let metadata = database.metadata().map_err(|_| REFUSAL)?;
+    let page_count: u64 = tx
+        .pragma_query_value(None, "page_count", |row| row.get(0))
+        .map_err(|_| REFUSAL)?;
+    let page_size: u64 = tx
+        .pragma_query_value(None, "page_size", |row| row.get(0))
+        .map_err(|_| REFUSAL)?;
+    let allocated_length = metadata.len().min(metadata.blocks().saturating_mul(512));
+    let growth = page_count
+        .saturating_mul(page_size)
+        .saturating_sub(allocated_length);
+    // Include a separate floor for final journal metadata and recovery. This
+    // floor is an admission observation, not a filesystem allocation grant.
+    let required = growth.saturating_add(RESERVE).saturating_add(page_size);
+    let available = super::issuer_reserve::free_bytes(directory.as_fd()).map_err(|_| REFUSAL)?;
+    if available >= required {
+        return Ok(());
+    }
+    let identity = reserve_identity(tx).map_err(|_| REFUSAL)?;
+    super::issuer_reserve::release_for_raw(
+        directory.as_fd(),
+        database.as_fd(),
+        &identity,
+        required - available,
+        required,
+    )
+    .map_err(|_| REFUSAL)?;
+    Ok(())
 }
 
 fn provision_physical_reserve(
@@ -710,6 +760,7 @@ impl Ledger {
         has_reserved_room(&tx, &self.dir, self.quota, requested.reserve)?;
         provision_physical_reserve(&self.owner_dir, &tx, requested.reserve, !was_active)?;
         tx.commit().map_err(err)?;
+        self.issuer_storage_provisioned = true;
         Ok(())
     }
 
