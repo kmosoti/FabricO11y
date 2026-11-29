@@ -2701,17 +2701,38 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
     assert!(
         matches!(submit(&address, ROTATED, full), Response::Error { error } if error == "issuer raw reserve unavailable; new commits refused")
     );
-    fs::write(&reserve_path, b"replacement reserve").unwrap();
-    let replacement_inode = fs::symlink_metadata(&reserve_path).unwrap().ino();
-    let replacement_commit = command("replacement", 6, &revision("replacement", BTreeSet::new()));
+    stop.store(true, Ordering::SeqCst);
+    task.join().unwrap();
+    drop(ledger);
+
+    let (address, stop, ledger, task) = start_issuer(&profile);
+    assert!(
+        !reserve_path.exists(),
+        "reopen must leave missing reserve absent"
+    );
     assert!(matches!(
-        submit(&address, ROTATED, replacement_commit),
+        submit(&address, ROTATED, first.clone()),
+        Response::EvidenceRecordIssued { receipt } if receipt == saved
+    ));
+    assert!(matches!(
+        exchange(&address, ROTATED, &read_revision),
+        Response::IssuedEvidenceRecord { readback } if readback.receipt == saved
+    ));
+    let post_restart_missing = command(
+        "post-restart-missing-reserve-refusal",
+        6,
+        &revision("post-restart-missing", BTreeSet::new()),
+    );
+    assert!(matches!(
+        submit(&address, ROTATED, post_restart_missing),
         Response::Error { error } if error == "issuer raw reserve unavailable; new commits refused"
     ));
     stop.store(true, Ordering::SeqCst);
     task.join().unwrap();
     drop(ledger);
 
+    fs::write(&reserve_path, b"replacement reserve").unwrap();
+    let replacement_inode = fs::symlink_metadata(&reserve_path).unwrap().ino();
     let (address, stop, ledger, task) = start_issuer(&profile);
     assert_eq!(
         fs::symlink_metadata(&reserve_path).unwrap().ino(),
@@ -2727,6 +2748,15 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
         exchange(&address, ROTATED, &read_revision),
         Response::IssuedEvidenceRecord { readback } if readback.receipt == saved
     ));
+    let post_restart_commit = command(
+        "post-restart-replacement-refusal",
+        6,
+        &revision("post-restart-replacement", BTreeSet::new()),
+    );
+    assert!(matches!(
+        submit(&address, ROTATED, post_restart_commit),
+        Response::Error { error } if error == "issuer raw reserve unavailable; new commits refused"
+    ));
     stop.store(true, Ordering::SeqCst);
     task.join().unwrap();
     drop(ledger);
@@ -2738,8 +2768,32 @@ fn ordinary_raw_ledger_opens_without_issuer_reserve() {
     let root = tempfile::tempdir_in(scratch).unwrap();
     let config = config(root.path());
     let reserve_path = config.storage.join("issuer-raw.reserve");
-    let _server = Server::open(config).unwrap();
+    let (address, stop, task) = start(&config);
+    let raw = proposal(1, 'c');
+    assert!(matches!(
+        exchange(
+            &address,
+            NODE,
+            &Request::Ingest {
+                origin: "origin".into(),
+                records: vec![ForwardRecord {
+                    source_id: 1,
+                    raw: raw.clone(),
+                }],
+            },
+        ),
+        Response::Committed { through: 1, .. }
+    ));
+    stop.store(true, Ordering::SeqCst);
+    task.join().unwrap();
+    let (address, stop, task) = start(&config);
+    assert!(matches!(
+        exchange(&address, READER, &Request::Evidence { canonical_id: 1 }),
+        Response::Found { row: Some(row) } if row.source_id == 1 && row.raw == raw
+    ));
     assert!(!reserve_path.exists());
+    stop.store(true, Ordering::SeqCst);
+    task.join().unwrap();
 }
 
 #[test]
