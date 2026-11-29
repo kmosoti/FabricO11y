@@ -46,6 +46,8 @@ pub struct JournalEntry {
     pub expected_version: u64,
     pub input: Evaluation,
     pub receipt: Receipt,
+    /// Digest of the exact persisted receipt encoding, independent of reserialization.
+    pub receipt_sha256: [u8; 32],
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JournalPage {
@@ -454,6 +456,7 @@ impl AlertJournal {
             let expected: i64 = row.get(1).map_err(|_| JournalError::Corrupt)?;
             let input: Vec<u8> = row.get(2).map_err(|_| JournalError::Corrupt)?;
             let receipt: Vec<u8> = row.get(3).map_err(|_| JournalError::Corrupt)?;
+            let receipt_sha256 = Sha256::digest(&receipt).into();
             let receipt: Receipt = decode(&receipt)?;
             let input: Evaluation = decode(&input)?;
             let wanted = after + entries.len() as u64;
@@ -495,6 +498,7 @@ impl AlertJournal {
                 expected_version: wanted,
                 input,
                 receipt,
+                receipt_sha256,
             });
         }
         if entries.len() != expected_count {
