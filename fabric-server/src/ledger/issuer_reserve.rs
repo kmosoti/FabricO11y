@@ -116,11 +116,17 @@ fn io(operation: &'static str, errno: Errno) -> Error {
 
 fn free_bytes(directory: BorrowedFd<'_>) -> Result<u64, Error> {
     let stats = fs::fstatvfs(directory).map_err(|errno| io("statvfs owner directory", errno))?;
-    let block_size = stats.f_frsize.max(stats.f_bsize);
-    if block_size == 0 {
-        return Err(Error::Invalid("filesystem reports zero block size"));
+    available_bytes(stats.f_bavail, stats.f_frsize, stats.f_bsize)
+}
+
+fn available_bytes(f_bavail: u64, f_frsize: u64, f_bsize: u64) -> Result<u64, Error> {
+    let allocation_unit = if f_frsize != 0 { f_frsize } else { f_bsize };
+    if allocation_unit == 0 {
+        return Err(Error::Invalid("filesystem reports zero allocation unit"));
     }
-    Ok(stats.f_bavail.saturating_mul(block_size))
+    f_bavail
+        .checked_mul(allocation_unit)
+        .ok_or(Error::Invalid("filesystem available byte count overflow"))
 }
 
 fn stat(fd: impl AsFd, operation: &'static str) -> Result<fs::Stat, Error> {
@@ -470,6 +476,20 @@ mod tests {
         path.join(FILE_NAME)
     }
 
+    #[test]
+    fn available_bytes_uses_fragment_size_not_io_block_size() {
+        assert_eq!(available_bytes(7, 1024, 4096), Ok(7 * 1024));
+        assert_eq!(available_bytes(7, 0, 1024), Ok(7 * 1024));
+        assert_eq!(
+            available_bytes(1, 0, 0),
+            Err(Error::Invalid("filesystem reports zero allocation unit"))
+        );
+        assert_eq!(
+            available_bytes(u64::MAX, 2, 1),
+            Err(Error::Invalid("filesystem available byte count overflow"))
+        );
+    }
+
     fn assert_private_bounded_mount(mount: &Path) {
         assert_eq!(mount, mount.canonicalize().expect("canonical mount"));
         let parent = mount.parent().expect("fixture parent");
@@ -606,7 +626,11 @@ mod tests {
             .unwrap();
         let initial_free = free_bytes(dir.as_fd()).unwrap();
         let stats = fs::fstatvfs(dir.as_fd()).unwrap();
-        let block_size = stats.f_frsize.max(stats.f_bsize);
+        let block_size = if stats.f_frsize != 0 {
+            stats.f_frsize
+        } else {
+            stats.f_bsize
+        };
         assert!(block_size > 0);
         let target_free = 32 * 1024;
         let required_floor = 64 * 1024;
@@ -684,6 +708,10 @@ mod tests {
         drop(filler);
         let evidence =
             release_for_raw(dir.as_fd(), db.as_fd(), &id, 512 * 1024, required_floor).unwrap();
+        println!(
+            "reserve_release_evidence free_before={} free_after={} observed_credit={}",
+            evidence.free_before_bytes, evidence.free_after_bytes, evidence.released_bytes
+        );
         assert!(evidence.released_bytes >= 512 * 1024);
         assert!(evidence.free_after_bytes >= required_floor);
         assert!(evidence.free_after_bytes > free_before);
