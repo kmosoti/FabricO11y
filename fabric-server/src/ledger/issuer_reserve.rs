@@ -6,9 +6,11 @@
 //! This module deliberately does not mutate SQLite state: a missing reserve
 //! after release is the durable fail-closed signal for issuer admission.
 
+#[cfg(test)]
+use rustix::fs::AtFlags;
 use rustix::{
     fd::AsFd,
-    fs::{self, AtFlags, FallocateFlags, FileType, Mode, OFlags},
+    fs::{self, FallocateFlags, FileType, Mode, OFlags},
     io::Errno,
     process,
 };
