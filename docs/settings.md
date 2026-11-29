@@ -76,3 +76,43 @@ installed receiver can have different systemd limits. Its startup readiness
 record contains the actual effective cap and the descriptor and cgroup inputs
 used by that process. Inspect the readiness record in the receiver unit's
 journal. Optional inputs are omitted in TOML and have a null value in JSON.
+
+### Local alert readers
+
+For local alert history, configure the optional server table
+`[alert_inbox]` with a literal loopback listener. Set `journal_path`
+to an already provisioned private journal directory. Set `provision_id`
+and the complete `[alert_inbox.provision]` including its rule. Add
+`[[alert_inbox.readers]]` entries with `principal` and a private
+`credential_file` for each named reader. Use separate credentials from
+the other server roles. The server validates the journal and reader
+grants before binding. Edit the grants in the server configuration and
+restart the process to apply the new grants.
+
+Use this profile from a trusted local listener. The canonical response
+does not authenticate the listener, so establish its identity separately
+before relying on its first response.
+
+```sh
+fabric --json alert-inbox --endpoint 127.0.0.1:17440 \
+  --credential-file /data/fabrico11y/credentials/alert-reader \
+  --expected-authority lab-receiver --expected-provision alerts-1 \
+  --checkpoint /data/fabrico11y/checkpoints/alert-reader.json
+```
+
+The checkpoint directory must already exist on disk and be private to
+the caller. Use `--limit` with a value from one through four to set
+the page size. The first authenticated response binds the checkpoint to
+its principal. Later polls verify the previous receipt. The CLI keeps
+the checkpoint on a gap and advances it after successful output flush.
+Use the immutable event ID to deduplicate replay after interruption.
+
+For the optional local MCP stdio reader, set `FABRIC_MCP_MODE=alert-reader`,
+`FABRIC_ALERT_ENDPOINT`, `FABRIC_ALERT_CREDENTIAL_FILE`,
+`FABRIC_ALERT_EXPECTED_AUTHORITY`, `FABRIC_ALERT_EXPECTED_PROVISION` and
+`FABRIC_ALERT_EXPECTED_PRINCIPAL`. Leave generic credential, HTTP and live
+socket settings unset. The `alert_inbox_page` and `alert_inbox_resume`
+tools each return up to four entries. Store the last fully consumed
+entry's decimal ordinal, event ID and exact receipt SHA-256 in the caller
+and supply them for resume. A structured gap means the prior receipt
+could not be confirmed in this provision.
