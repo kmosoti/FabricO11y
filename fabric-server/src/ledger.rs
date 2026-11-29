@@ -118,7 +118,41 @@ fn enforce_private_state_files(dir: &Path, names: &[&str]) -> Result<(), String>
     }
     Ok(())
 }
+#[cfg(test)]
+pub(crate) fn issuer_sqlite_full_count() -> usize {
+    issuer::issuer_sqlite_full_count()
+}
+
 impl Ledger {
+    #[cfg(test)]
+    pub(crate) fn test_issuer_failed_command_count(&self) -> u64 {
+        self.conn.query_row("SELECT count(*) FROM issuer_record WHERE epoch=1 AND scope='research' AND command_id='after-full'", [], |r| r.get(0)).unwrap()
+    }
+    #[cfg(test)]
+    pub(crate) fn test_issuer_storage_stats(&self) -> (u64, u64, u64, u64, u64, u64) {
+        let page = |name| {
+            self.conn
+                .pragma_query_value(None, name, |r| r.get::<_, u64>(0))
+                .unwrap()
+        };
+        let (frontier, used): (u64, u64) = self
+            .conn
+            .query_row(
+                "SELECT frontier,used_bytes FROM issuer_scope WHERE epoch=1 AND name='research'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        (
+            page("page_count"),
+            page("max_page_count"),
+            page("freelist_count"),
+            page("page_size"),
+            frontier,
+            used,
+        )
+    }
+
     pub fn open(dir: &Path, quota: u64) -> Result<Self, String> {
         Self::open_with_engine_auth(dir, quota, None, None, false)
     }
