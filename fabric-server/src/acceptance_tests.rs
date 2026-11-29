@@ -2863,9 +2863,13 @@ fn issued_frozen_snapshot_preserves_eight_case_cutoffs_after_reopen() {
         cases: (1..=8).map(|n| format!("case-{n:02}")).collect(),
         definition: issuer_snapshot_definition(),
     };
+    let policy_digest = match std::env::var_os("FABRIC_TEST_ISSUER_POLICY_SHA256_FILE") {
+        Some(path) => private_handoff_digest(Path::new(&path)),
+        None => [0x3a; 32],
+    };
     let profile = IssuerProvision {
         restore_epoch: 1,
-        policy_sha256: [0x3a; 32],
+        policy_sha256: policy_digest,
         physical_reserve_bytes: 1 << 20,
         aggregate_bytes: 1 << 18,
         rosters: vec![roster.clone()],
@@ -2920,6 +2924,7 @@ fn issued_frozen_snapshot_preserves_eight_case_cutoffs_after_reopen() {
         .unwrap()
         .unwrap();
     assert_eq!(roster_receipt.ordinal, 1);
+    assert_eq!(roster_receipt.policy_sha256, policy_digest);
     let scope = ReportScope::new(roster.origin.clone(), roster.producer.clone()).unwrap();
     let report = |n: u64| format!("00000000-0000-4000-8000-{n:012x}");
     let time = |id: u64| ProvenancedTime {
@@ -3531,6 +3536,7 @@ fn issued_frozen_snapshot_preserves_eight_case_cutoffs_after_reopen() {
         else {
             panic!("authorized handoff reader could not fetch exact receipt");
         };
+        assert_eq!(readback.receipt.policy_sha256, policy_digest);
         readbacks.push(readback);
     }
     let handoff = ReviewHandoff {
@@ -3545,6 +3551,13 @@ fn issued_frozen_snapshot_preserves_eight_case_cutoffs_after_reopen() {
     };
     let portable = issuer_review::export_handoff(&handoff).unwrap();
     let portable_digest: [u8; 32] = Sha256::digest(&portable).into();
+    run_fresh_handoff_child(
+        root.path(),
+        &address,
+        &portable,
+        portable_digest,
+        policy_digest,
+    );
     let verified = issuer_review::verify_handoff(&portable, portable_digest, |request| {
         match exchange(
             &address,
@@ -4037,4 +4050,204 @@ fn issuer_bounded_filesystem_full_preserves_receipt() {
     drop(ledger);
     fs::remove_dir_all(&root).unwrap();
     println!("issuer_full_receipt_reopen_retry=passed");
+}
+
+// Inputs are deliberately private, bounded and opened without following symlinks.
+fn private_handoff_bytes(path: &Path, limit: usize) -> Vec<u8> {
+    use std::io::Read;
+    assert!(path.is_absolute());
+    let fd = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .expect("private handoff input unavailable");
+    let mut file = fs::File::from(fd);
+    let meta = file.metadata().unwrap();
+    assert!(
+        meta.is_file()
+            && meta.uid() == rustix::process::getuid().as_raw()
+            && meta.mode() & 0o077 == 0
+            && meta.len() <= limit as u64
+    );
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert!(bytes.len() <= limit);
+    bytes
+}
+fn private_handoff_digest(path: &Path) -> [u8; 32] {
+    let bytes = private_handoff_bytes(path, 64);
+    assert_eq!(
+        bytes.len(),
+        64,
+        "digest must be 64 lowercase hexadecimal bytes"
+    );
+    assert!(
+        bytes
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+    );
+    let mut digest = [0; 32];
+    for (index, pair) in bytes.chunks_exact(2).enumerate() {
+        digest[index] = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
+    }
+    digest
+}
+fn write_private_handoff(path: &Path, bytes: &[u8]) {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap();
+    file.write_all(bytes).unwrap();
+    file.sync_all().unwrap();
+}
+fn run_fresh_handoff_child(
+    root: &Path,
+    address: &str,
+    portable: &[u8],
+    digest: [u8; 32],
+    policy: [u8; 32],
+) {
+    use std::process::{Child, Command, Stdio};
+    struct Reap(Child);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let handoff_path = root.join("fresh-review-handoff.json");
+    let digest_path = root.join("fresh-review-handoff.sha256");
+    let policy_path = root.join("fresh-review-policy.sha256");
+    let hex = |bytes: &[u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    write_private_handoff(&handoff_path, portable);
+    write_private_handoff(&digest_path, hex(&digest).as_bytes());
+    write_private_handoff(&policy_path, hex(&policy).as_bytes());
+    let mut child = Reap(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "acceptance_tests::fresh_issuer_review_handoff_child",
+                "--ignored",
+            ])
+            .env_clear()
+            .env("FABRIC_HANDOFF_CHILD_ADDRESS", address)
+            .env("FABRIC_HANDOFF_CHILD_DATA", &handoff_path)
+            .env("FABRIC_HANDOFF_CHILD_DIGEST", &digest_path)
+            .env("FABRIC_HANDOFF_CHILD_POLICY", &policy_path)
+            .env("FABRIC_HANDOFF_CHILD_CREDENTIAL", root.join("beta-review"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            assert!(status.success(), "fresh handoff child failed: {status}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "fresh handoff child timed out");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+#[ignore = "launched only by the bounded parent handoff fixture"]
+fn fresh_issuer_review_handoff_child() {
+    use fabric_colloquium::{
+        ActorId, ContributionId, Kind, PrincipalId, TeamId, portable::decode_contribution,
+    };
+    use fabric_evidence::{
+        issuer::RecordKind,
+        issuer_review::{self, IssuedRef, ReviewContribution},
+    };
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeSet;
+    let path = |name| PathBuf::from(std::env::var_os(name).expect("explicit private child input"));
+    let data = private_handoff_bytes(
+        &path("FABRIC_HANDOFF_CHILD_DATA"),
+        issuer_review::MAX_HANDOFF_BYTES,
+    );
+    let digest = private_handoff_digest(&path("FABRIC_HANDOFF_CHILD_DIGEST"));
+    let policy = private_handoff_digest(&path("FABRIC_HANDOFF_CHILD_POLICY"));
+    let credential = fabric::query::read_credential_file(&path("FABRIC_HANDOFF_CHILD_CREDENTIAL"))
+        .expect("private child credential");
+    let address = std::env::var("FABRIC_HANDOFF_CHILD_ADDRESS").unwrap();
+    let socket: std::net::SocketAddr = address.parse().unwrap();
+    assert!(socket.ip().is_loopback() && socket.port() != 0);
+    let mut checked = 0usize;
+    let verified = issuer_review::verify_handoff(&data, digest, |request| {
+        let response = canonical::exchange(
+            &address,
+            &credential,
+            &Request::ReadIssuedEvidenceRecord { request },
+            Instant::now() + Duration::from_secs(10),
+        )
+        .map_err(|_| fabric_evidence::issuer::Error::Denied)?;
+        match response {
+            Response::IssuedEvidenceRecord { readback }
+                if readback.receipt.policy_sha256 == policy =>
+            {
+                checked += 1;
+                Ok(readback)
+            }
+            _ => Err(fabric_evidence::issuer::Error::Denied),
+        }
+    })
+    .expect("fresh child could not reauthorize handoff");
+    assert_eq!(checked, verified.handoff().records.len());
+    assert_eq!(verified.handoff().scope, "investigation");
+    assert_eq!(verified.as_of_issuer_ordinal(), 11);
+    assert_eq!(verified.selected_decision().seal.ordinal, 10);
+    assert_eq!(verified.selected_decision().proposal.ordinal, 9);
+    assert_eq!(verified.seals().len(), 2);
+    let dissent = verified
+        .handoff()
+        .records
+        .iter()
+        .find(|r| r.receipt.ordinal == 6)
+        .expect("missing dissent");
+    assert_eq!(dissent.receipt.kind, RecordKind::ReviewContribution);
+    assert_eq!(dissent.receipt.principal, "beta-review");
+    let reference = IssuedRef::from(&dissent.receipt);
+    assert!(
+        verified
+            .seals()
+            .iter()
+            .all(|seal| seal.objections == vec![reference.clone()])
+    );
+    let binding: ReviewContribution = issuer_review::decode(&dissent.canonical_record).unwrap();
+    let content = decode_contribution(&binding.contribution).unwrap();
+    assert_eq!(content.actor, ActorId([22; 32]));
+    assert_eq!(content.team, Some(TeamId([42; 32])));
+    assert_eq!(
+        content.kind,
+        Kind::Custom {
+            namespace: "fabric.review.v1".into(),
+            name: "objection".into()
+        }
+    );
+    assert_eq!(
+        content.parents,
+        BTreeSet::from([ContributionId([10; 32]), ContributionId([11; 32])])
+    );
+    let principal = format!(
+        "fabric-review-principal-v1\0{}\0{}\0beta-review",
+        verified.handoff().receiver,
+        verified.handoff().scope
+    );
+    assert_eq!(
+        content.principal,
+        PrincipalId(Sha256::digest(principal.as_bytes()).into())
+    );
 }
