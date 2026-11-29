@@ -1776,3 +1776,271 @@ fn alert_inbox_native_cursor_is_scoped_and_freezes_frontier() {
     stop.store(true, Ordering::SeqCst);
     task.join().unwrap();
 }
+
+/// Guard supplies exact reviewed binaries; default workspace tests remain offline.
+#[test]
+fn alert_inbox_real_serve_config_and_cli_process() {
+    use crate::alert_journal::{AlertJournal, Provision};
+    use fabric_alert::{Direction, Evaluation, Rule, Sample};
+    use std::process::{Child, Command, Stdio};
+    let server_bin = std::env::var_os("FABRIC_ALERT_INBOX_SERVER_TEST_BIN");
+    let cli_bin = std::env::var_os("FABRIC_ALERT_INBOX_CLI_TEST_BIN");
+    if server_bin.is_none() && cli_bin.is_none() {
+        return;
+    }
+    let server_bin = PathBuf::from(server_bin.expect("both exact test binaries required"));
+    let cli_bin = PathBuf::from(cli_bin.expect("both exact test binaries required"));
+    for path in [&server_bin, &cli_bin] {
+        assert!(
+            path.is_absolute()
+                && path.is_file()
+                && fs::canonicalize(path).is_ok_and(|actual| actual == *path),
+            "exact canonical executable path required"
+        );
+    }
+    struct Guard(Child);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if matches!(self.0.try_wait(), Ok(None)) {
+                let _ = self.0.kill();
+            }
+            let _ = self.0.wait();
+        }
+    }
+    fn wait_exit(child: &mut Child, duration: Duration) -> std::process::ExitStatus {
+        let until = Instant::now() + duration;
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < until, "fixture process deadline");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    fn quote(path: &Path) -> String {
+        serde_json::to_string(path.to_str().unwrap()).unwrap()
+    }
+    fn bytes(n: u8, count: usize) -> String {
+        vec![n.to_string(); count].join(",")
+    }
+    assert!(
+        !std::env::var_os(fabric::self_telemetry::SOCKET_ENV).is_some_and(|v| !v.is_empty()),
+        "fixture requires telemetry disabled"
+    );
+    let root = tempfile::tempdir_in(std::env::var_os("TMPDIR").expect("disk TMPDIR")).unwrap();
+    let mut config = config(root.path());
+    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    config.listen = reservation.local_addr().unwrap().to_string();
+    drop(reservation);
+    let existing = Server::open(config.clone()).unwrap();
+    let authority = existing.reads.authority.clone();
+    drop(existing);
+    let provision = Provision {
+        version: 1,
+        authority: authority.clone(),
+        scope: "alerts".into(),
+        capacity: 8,
+        rule: Rule {
+            rule_id: [1; 16],
+            instance_id: [2; 16],
+            revision: 1,
+            profile: [3; 32],
+            source: [4; 32],
+            direction: Direction::Above,
+            trigger: 10,
+            recovery: 5,
+            firing_hold: 2,
+            recovery_hold: 2,
+        },
+    };
+    let journal_path = root.path().join("journal");
+    let mut journal = AlertJournal::open(&journal_path, provision).unwrap();
+    let mut event_ids = Vec::new();
+    for n in 1..=2 {
+        let input = Evaluation {
+            profile: [3; 32],
+            source: [4; 32],
+            frontier: n,
+            time: n,
+            sample: Sample::Covered {
+                value: 11,
+                evidence: [5; 32],
+                coverage_start: 0,
+                coverage_end: n,
+            },
+        };
+        event_ids.push(
+            journal
+                .apply(&authority, "alerts", &format!("event-{n}"), n - 1, input)
+                .unwrap()
+                .event_id,
+        );
+    }
+    drop(journal);
+    let alert_credential = root.path().join("alert-reader");
+    const ALERT_SECRET: &str = "separate-process-alert-reader-secret";
+    fs::write(&alert_credential, ALERT_SECRET).unwrap();
+    fs::set_permissions(&alert_credential, fs::Permissions::from_mode(0o600)).unwrap();
+    let checkpoint_dir = root.path().join("checkpoint");
+    fs::create_dir(&checkpoint_dir).unwrap();
+    fs::set_permissions(&checkpoint_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let checkpoint = checkpoint_dir.join("state");
+    let mut common = format!(
+        "version = 1\nlisten = {}\nstorage = {}\nprojection = {}\nquota_bytes = {}\nprojection_quota_bytes = {}\nreader_credential_file = {}\nmax_connections = {}\n",
+        serde_json::to_string(&config.listen).unwrap(),
+        quote(&config.storage),
+        quote(&config.projection),
+        config.quota_bytes,
+        config.projection_quota_bytes,
+        quote(&config.reader_credential_file),
+        config.max_connections
+    );
+    for node in &config.nodes {
+        common.push_str(&format!(
+            "[[nodes]]\norigin = {}\ncredential_file = {}\n",
+            serde_json::to_string(&node.origin).unwrap(),
+            quote(&node.credential_file)
+        ));
+    }
+    for writer in &config.decision_writers {
+        common.push_str(&format!("[[decision_writers]]\nwriter = {}\nscope = {}\norigin = {}\nproducer = {}\ncredential_file = {}\n", serde_json::to_string(&writer.writer).unwrap(), serde_json::to_string(&writer.scope).unwrap(), serde_json::to_string(&writer.origin).unwrap(), serde_json::to_string(&writer.producer).unwrap(), quote(&writer.credential_file)));
+    }
+    let inbox = |path: &Path| {
+        format!(
+            "[alert_inbox]\njournal_path = {}\nprovision_id = \"journal-1\"\n[alert_inbox.provision]\nversion = 1\nauthority = {}\nscope = \"alerts\"\ncapacity = 8\n[alert_inbox.provision.rule]\nrule_id = [{}]\ninstance_id = [{}]\nrevision = 1\nprofile = [{}]\nsource = [{}]\ndirection = \"Above\"\ntrigger = 10\nrecovery = 5\nfiring_hold = 2\nrecovery_hold = 2\n[[alert_inbox.readers]]\nprincipal = \"alice\"\ncredential_file = {}\n",
+            quote(path),
+            serde_json::to_string(&authority).unwrap(),
+            bytes(1, 16),
+            bytes(2, 16),
+            bytes(3, 32),
+            bytes(4, 32),
+            quote(&alert_credential)
+        )
+    };
+    let config_path = root.path().join("server.toml");
+    let launch = |config_path: &Path| -> Guard {
+        Guard(
+            Command::new(&server_bin)
+                .env_clear()
+                .env("TMPDIR", root.path())
+                .arg("serve")
+                .arg(config_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let wait_ready = |child: &mut Guard, credential: &str, request: &Request| {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(
+                child.0.try_wait().unwrap().is_none(),
+                "server exited before readiness"
+            );
+            if let Ok(reply) = canonical::exchange(
+                &config.listen,
+                credential,
+                request,
+                Instant::now() + Duration::from_millis(300),
+            ) {
+                return reply;
+            }
+            assert!(Instant::now() < until, "server readiness deadline");
+            thread::sleep(Duration::from_millis(25));
+        }
+    };
+    // The omitted profile retains the ordinary listener and grants no alert credential.
+    fs::write(&config_path, &common).unwrap();
+    let mut normal = launch(&config_path);
+    assert!(matches!(
+        wait_ready(&mut normal, READER, &Request::Progress),
+        Response::Progress { .. }
+    ));
+    assert!(
+        canonical::exchange(
+            &config.listen,
+            ALERT_SECRET,
+            &Request::AlertInboxPageBound { limit: 1 },
+            Instant::now() + Duration::from_secs(1)
+        )
+        .is_err()
+    );
+    drop(normal);
+    fs::write(&config_path, format!("{common}{}", inbox(&journal_path))).unwrap();
+    let mut serving = launch(&config_path);
+    assert!(
+        matches!(wait_ready(&mut serving, ALERT_SECRET, &Request::AlertInboxPageBound { limit: 1 }),
+        Response::AlertInboxPageBound { authority: ref found_authority, ref provision, ref entries, .. } if found_authority == &authority && provision == "journal-1" && entries.len() == 1)
+    );
+    let run_cli = |index: usize| {
+        let output_path = root.path().join(format!("cli-{index}.json"));
+        let output = fs::File::create(&output_path).unwrap();
+        let mut child = Guard(
+            Command::new(&cli_bin)
+                .env_clear()
+                .env("TMPDIR", root.path())
+                .arg("--json")
+                .arg("alert-inbox")
+                .args(["--endpoint", &config.listen, "--credential-file"])
+                .arg(&alert_credential)
+                .args([
+                    "--expected-authority",
+                    &authority,
+                    "--expected-provision",
+                    "journal-1",
+                    "--checkpoint",
+                ])
+                .arg(&checkpoint)
+                .args(["--limit", "1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(output))
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        assert!(wait_exit(&mut child.0, Duration::from_secs(10)).success());
+        let value: serde_json::Value =
+            serde_json::from_slice(&fs::read(output_path).unwrap()).unwrap();
+        assert_eq!(
+            value["entries"][0]["event_id"].as_str(),
+            Some(event_ids[index].as_str())
+        );
+        assert_eq!(
+            value["entries"][0]["ordinal"].as_u64(),
+            Some(index as u64 + 1)
+        );
+    };
+    run_cli(0);
+    run_cli(1);
+    drop(serving);
+    // A pre-existing empty regular file is not a provisioned journal.
+    let empty = root.path().join("empty-journal");
+    fs::create_dir(&empty).unwrap();
+    fs::set_permissions(&empty, fs::Permissions::from_mode(0o700)).unwrap();
+    let empty_db = empty.join("alert.sqlite");
+    fs::write(&empty_db, []).unwrap();
+    fs::set_permissions(&empty_db, fs::Permissions::from_mode(0o600)).unwrap();
+    let vacant = TcpListener::bind("127.0.0.1:0").unwrap();
+    let refused_address = vacant.local_addr().unwrap().to_string();
+    drop(vacant);
+    let empty_common = common.replace(
+        &format!(
+            "listen = {}",
+            serde_json::to_string(&config.listen).unwrap()
+        ),
+        &format!(
+            "listen = {}",
+            serde_json::to_string(&refused_address).unwrap()
+        ),
+    );
+    fs::write(&config_path, format!("{empty_common}{}", inbox(&empty))).unwrap();
+    let mut refused = launch(&config_path);
+    assert!(!wait_exit(&mut refused.0, Duration::from_secs(10)).success());
+    assert_eq!(fs::metadata(&empty_db).unwrap().len(), 0);
+    assert!(
+        TcpListener::bind(&refused_address).is_ok(),
+        "invalid profile must not leave listener"
+    );
+}
