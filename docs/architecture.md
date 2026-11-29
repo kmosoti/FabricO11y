@@ -565,6 +565,52 @@ trace observations map to the same narrower shared rows; this projection does
 not provide general OTLP field preservation or negotiation. See the
 [registry wire contract](../registry/README.md) for version details.
 
+### Selected read-time semantic mapping
+
+`fabric --json spindle-otel-mapping --socket PATH --origin ORIGIN --record-id N`
+reads exactly one retained record from the existing local Spindle socket. It
+requires the exact origin and nonzero record ID; missing, aged-out, mismatched,
+malformed, and unsupported records are refused. The versioned report covers V3
+text logs, V3 gauge metrics, and V4 service-request spans only. It preserves the
+Spindle origin and record/producer identity, original nanosecond timestamp,
+metric physical unit, and explicit trace and parent identifiers. Large unsigned
+identifiers and nanosecond quantities are decimal strings in the report.
+
+The comparison uses the following selected OTel data-model concepts; the report
+is Fabric JSON and is not serialized in the OTLP data model:
+
+| Fabric source | Selected comparison |
+| --- | --- |
+| V3 text log `timestamp_ns`, `level`, `message` | LogRecord time, severity text, and string body. |
+| V3 gauge `timestamp_ns`, metric `name`, `unit`, `value` | Gauge number point time and double value, with metric name and unit. |
+| V4 service request `span`, operation | Span trace ID, span ID, optional parent span ID, and name. |
+
+The service, outcome, one source timestamp, and duration remain explicit Fabric
+fields; they do not establish OTel span start/end timestamps or a complete OTel
+status mapping. The report carries source identity alongside the selected
+fields and marks a successful origin-bound read with `custody_read: true`; the
+pure mapper's caller-supplied identity is marked `false`.
+
+The report compares the source with the existing Fabric projection using an
+ordered `projection_losses` array of field paths and classes. The source
+registry name is not carried directly in projected rows; timestamps change
+units to integer milliseconds and any nonzero sub-millisecond remainder is lost.
+Span durations convert from integer nanoseconds to floating-point milliseconds.
+The metric row's `unit` is the local resource label; its physical unit remains
+in `labels_json.metric_unit`. Provenance is stored separately in the existing
+internal Parquet provenance column. The report is recomputed from retained raw
+custody data, not stored as a new Parquet field, and is unavailable if that data
+is no longer retained. This local report is a selected semantic comparison, not
+an OTLP message, exporter, protocol implementation, or a claim of complete OTel
+coverage.
+
+The comparison is scoped to the OpenTelemetry [specification v1.63.0](https://github.com/open-telemetry/opentelemetry-specification/releases/tag/v1.63.0)
+and [semantic conventions v1.37.0](https://github.com/open-telemetry/semantic-conventions/releases/tag/v1.37.0).
+It does not synthesize absent observed/start/end times, instrumentation scope or
+resource objects, histogram/summary/exemplar data, log bodies beyond the selected
+text form, span events or links. Fabric-specific identity, custody, and other
+domain extensions remain Fabric fields outside the selected semantic mapping.
+
 ### Versioned trace parents
 
 The opt-in `fabrico11y/4` trace envelope uses the v3 context and producer lease

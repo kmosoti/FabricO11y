@@ -56,6 +56,7 @@ TOML-native records without changing that cohort or its count.
 | [D-0203 · Bounded lexical rebuild](decisions/D-0203-bounded-lexical.md) | `agent` | `false` | Deterministic within-revision token adjacency with explicit limits |
 | [D-0217 · Versioned trace parents](decisions/D-0217-versioned-trace-parent.md) | `agent` | `false` | Opt-in trace envelope with bounded IDs and explicit same-trace parent references |
 | [D-0218 · Bounded structured metric labels](decisions/D-0218-bounded-metric-labels.md) | `agent` | `false` | Opt-in metric labels, exact custody reservations and finite local and canonical series bounds |
+| [D-0237 · Read-time selected telemetry mapping](decisions/D-0237-read-time-telemetry-mapping.md) | `agent` | `false` | Retained-record semantic comparison with explicit projection losses |
 | [D-0202 · Portable corpus views](decisions/D-0202-portable-corpus.md) | `agent` | `false` | Bounded deterministic view transfer and availability claims |
 | [D-0201 · Explicit corpus as-of views](decisions/D-0201-corpus-as-of.md) | `agent` | `false` | Bounded frozen membership and conjunctive support claims |
 | [D-0348 · Receipt-bound reported attempts](decisions/D-0348-receipt-bound-attempts.md) | `agent` | `false` | Strict authenticated attempt readback and its limits |
