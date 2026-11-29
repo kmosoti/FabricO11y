@@ -1455,6 +1455,17 @@ fn alert_inbox_native_cursor_is_scoped_and_freezes_frontier() {
         grant("alice", "alice-alert-secret-for-test"),
         grant("bob", "bob-alert-secret-for-test"),
     ];
+    assert!(matches!(
+        Server::open_with_alert_inbox(
+            config.clone(),
+            AlertInboxConfig {
+                provision_id: "different-journal".into(),
+                journal: journal.clone(),
+                grants: grants.clone(),
+            },
+        ),
+        Err(error) if error == "invalid alert inbox grant"
+    ));
     let server = Server::open_with_alert_inbox(
         config.clone(),
         AlertInboxConfig {
@@ -1479,13 +1490,13 @@ fn alert_inbox_native_cursor_is_scoped_and_freezes_frontier() {
             entries,
             next_cursor: Some(cursor),
             ..
-        } => (
-            entries[0]["event"]["receipt"]["event_id"]
-                .as_str()
-                .unwrap()
-                .to_owned(),
-            cursor,
-        ),
+        } => {
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].ordinal, 1);
+            assert_eq!(entries[0].source_frontier, 1);
+            assert_eq!(entries[0].evidence_reference, Some([5; 32]));
+            (entries[0].event_id.clone(), cursor)
+        }
         other => panic!("unexpected {other:?}"),
     };
     journal
@@ -1523,10 +1534,11 @@ fn alert_inbox_native_cursor_is_scoped_and_freezes_frontier() {
             entries,
             next_cursor: None,
             ..
-        } => entries[0]["event"]["receipt"]["event_id"]
-            .as_str()
-            .unwrap()
-            .to_owned(),
+        } => {
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].ordinal, 2);
+            entries[0].event_id.clone()
+        }
         other => panic!("unexpected {other:?}"),
     };
     assert_ne!(first_id, second_id);
