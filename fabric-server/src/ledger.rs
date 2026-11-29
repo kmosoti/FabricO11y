@@ -7,6 +7,10 @@ use fabric::{
 };
 mod issuer;
 
+#[cfg(test)]
+#[path = "ledger/issuer_reserve.rs"]
+mod issuer_reserve;
+
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::{
