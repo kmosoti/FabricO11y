@@ -33,6 +33,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
+mod corpus;
 mod device_memory;
 mod guide;
 mod live_cursor;
@@ -86,6 +87,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Compare caller-selected dependencies in two portable research views.
+    Corpus(corpus::Args),
     /// Look up features, tested scenarios, and scoped proof references offline.
     Guide(guide::GuideArgs),
     /// Inspect effective configuration as TOML or JSON without starting a daemon.
@@ -282,6 +285,9 @@ async fn run() -> Result<(), String> {
     if let Commands::Guide(args) = &cli.command {
         return guide::run(args, format);
     }
+    if let Commands::Corpus(args) = &cli.command {
+        return corpus::run(args, format);
+    }
     if let Some(result) = dispatch_device_memory(&cli, device_memory::run) {
         return result;
     }
@@ -309,6 +315,7 @@ async fn run() -> Result<(), String> {
 
     match &cli.command {
         Commands::Guide(_)
+        | Commands::Corpus(_)
         | Commands::ProjectionReady(_)
         | Commands::ReceiptBatchReady(_)
         | Commands::ProductionReady(_)

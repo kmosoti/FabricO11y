@@ -1422,6 +1422,7 @@ dependencies = [
  "clap",
  "fabric",
  "fabric-collect",
+ "fabric-corpus",
  "fabric-core",
  "fabric-graph",
  "fabric-query",

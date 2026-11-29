@@ -15,6 +15,7 @@ chrono.workspace = true
 clap = { version = "=4.6.7", features = ["derive", "env"] }
 fabric = { path = "../fabric" }
 fabric-collect = { path = "../fabric-collect" }
+fabric-corpus = { path = "../fabric-corpus" }
 fabric-core = { path = "../fabric-core" }
 fabric-graph = { path = "../fabric-graph" }
 fabric-query = { path = "../fabric-query" }
