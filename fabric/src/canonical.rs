@@ -526,6 +526,11 @@ pub fn exchange(
     {
         return Err("canonical batch limit".into());
     }
+    // Finish bounded serialization before the receiver starts its handshake deadline.
+    let request_bytes = serde_json::to_vec(request).map_err(|e| e.to_string())?;
+    if request_bytes.len() > MAX_FRAME {
+        return Err("canonical frame limit".into());
+    }
     let client_nonce = random_nonce_hex()?;
     let mut stream = TcpStream::connect_timeout(&address, remaining(deadline)?)
         .map_err(|e| format!("connect: {e}"))?;
@@ -546,10 +551,6 @@ pub fn exchange(
         serde_json::from_slice(&challenge_bytes).map_err(|e| e.to_string())?;
     verify_server_challenge(credential, &client_nonce, &challenge)?;
 
-    let request_bytes = serde_json::to_vec(request).map_err(|e| e.to_string())?;
-    if request_bytes.len() > MAX_FRAME {
-        return Err("canonical frame limit".into());
-    }
     let proof = build_client_proof(
         credential,
         &client_nonce,
