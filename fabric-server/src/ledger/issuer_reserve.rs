@@ -148,7 +148,7 @@ fn validate_database_device(database: BorrowedFd<'_>, owner_device: u64) -> Resu
     let st = stat(database, "stat canonical database")?;
     if FileType::from_raw_mode(st.st_mode as _) != FileType::RegularFile
         || st.st_uid != process::getuid().as_raw()
-        || st.st_dev as u64 != owner_device
+        || st.st_dev != owner_device
     {
         return Err(Error::Invalid(
             "canonical database and owner directory must be regular files on one device",
@@ -178,9 +178,9 @@ fn validate_reserve_file(
         || st.st_uid != process::getuid().as_raw()
         || mode(st.st_mode) != MODE_PRIVATE
         || st.st_nlink != 1
-        || st.st_dev as u64 != owner_device
-        || st.st_dev as u64 != identity.device
-        || st.st_ino as u64 != identity.inode
+        || st.st_dev != owner_device
+        || st.st_dev != identity.device
+        || st.st_ino != identity.inode
         || st.st_size < 0
         || st.st_size as u64 != identity.file_bytes
         || identity.file_bytes != identity.capacity_bytes.saturating_add(HEADER_BYTES)
@@ -227,7 +227,7 @@ pub(crate) fn allocate(
         return Err(Error::Invalid("capacity and generation must be nonzero"));
     }
     let owner = validate_owner_directory(directory)?;
-    validate_database_device(database, owner.st_dev as u64)?;
+    validate_database_device(database, owner.st_dev)?;
     let file_bytes = capacity_bytes
         .checked_add(HEADER_BYTES)
         .ok_or(Error::Invalid("reserve size overflow"))?;
@@ -271,7 +271,7 @@ pub(crate) fn allocate(
         operation: "sync reserve file",
         errno: Errno::from_io_error(&error).unwrap_or(Errno::IO),
     })?;
-    let st = validate_created_file(&file, owner.st_dev as u64, file_bytes)?;
+    let st = validate_created_file(&file, owner.st_dev, file_bytes)?;
     fs::fsync(directory).map_err(|errno| io("sync owner directory", errno))?;
     let after = free_bytes(directory)?;
     if free.saturating_sub(after) < file_bytes || after < minimum_free_after_bytes {
@@ -280,8 +280,8 @@ pub(crate) fn allocate(
         ));
     }
     Ok(Identity {
-        device: st.st_dev as u64,
-        inode: st.st_ino as u64,
+        device: st.st_dev,
+        inode: st.st_ino,
         file_bytes,
         capacity_bytes,
         generation,
@@ -298,7 +298,7 @@ fn validate_created_file(
         || st.st_uid != process::getuid().as_raw()
         || mode(st.st_mode) != MODE_PRIVATE
         || st.st_nlink != 1
-        || st.st_dev as u64 != owner_device
+        || st.st_dev != owner_device
         || st.st_size < 0
         || st.st_size as u64 != file_bytes
         || st.st_blocks < 0
@@ -319,10 +319,10 @@ pub(crate) fn verify(
     identity: &Identity,
 ) -> Result<(), Error> {
     let owner = validate_owner_directory(directory)?;
-    validate_database_device(database, owner.st_dev as u64)?;
+    validate_database_device(database, owner.st_dev)?;
     let fd = open_reserve(directory, false)?;
     let mut file = File::from(fd);
-    validate_reserve_file(&mut file, owner.st_dev as u64, identity)?;
+    validate_reserve_file(&mut file, owner.st_dev, identity)?;
     Ok(())
 }
 
@@ -343,13 +343,13 @@ pub(crate) fn release_for_raw(
     required_after_bytes: u64,
 ) -> Result<ReleaseEvidence, Error> {
     let owner = validate_owner_directory(directory)?;
-    validate_database_device(database, owner.st_dev as u64)?;
+    validate_database_device(database, owner.st_dev)?;
     if minimum_release_bytes == 0 || minimum_release_bytes > identity.capacity_bytes {
         return Err(Error::Invalid("invalid release byte contract"));
     }
     let fd = open_reserve(directory, true)?;
     let mut file = File::from(fd);
-    let before = validate_reserve_file(&mut file, owner.st_dev as u64, identity)?;
+    let before = validate_reserve_file(&mut file, owner.st_dev, identity)?;
     let free_before = free_bytes(directory)?;
     let allocated = (before.st_blocks as u64).saturating_mul(512);
     if free_before.saturating_add(allocated) < required_after_bytes {
@@ -604,33 +604,88 @@ mod tests {
             .create_new(true)
             .open(&filler_path)
             .unwrap();
-        let chunk = [0x5a; 64 * 1024];
-        let mut written = 0u64;
-        loop {
-            assert!(
-                written <= 64 * 1024 * 1024,
-                "fixture did not fill its bound"
-            );
-            match filler.write(&chunk) {
-                Ok(0) => panic!("zero-length filler write"),
-                Ok(count) => written = written.saturating_add(count as u64),
-                Err(error) if error.raw_os_error() == Some(28) => break,
-                Err(error) => panic!("unexpected filler failure: {error}"),
+        let initial_free = free_bytes(dir.as_fd()).unwrap();
+        let stats = fs::fstatvfs(dir.as_fd()).unwrap();
+        let block_size = stats.f_frsize.max(stats.f_bsize);
+        assert!(block_size > 0);
+        let target_free = 32 * 1024;
+        let required_floor = 64 * 1024;
+        println!(
+            "reserve_fill_start initial_free={initial_free} target_free={target_free} floor={required_floor}"
+        );
+        let mut offset = 0u64;
+        let mut operations = 0u64;
+        let mut enospc_seen = false;
+        while operations < 32 {
+            let free_now = free_bytes(dir.as_fd()).unwrap();
+            if free_now < target_free {
+                break;
+            }
+            let available = free_now.saturating_sub(target_free);
+            let request = (available.min(4 * 1024 * 1024) / block_size) * block_size;
+            if request == 0 {
+                break;
+            }
+            match fs::fallocate(&filler, FallocateFlags::empty(), offset, request) {
+                Ok(()) => {
+                    offset = offset.saturating_add(request);
+                    operations += 1;
+                    let after = free_bytes(dir.as_fd()).unwrap();
+                    let allocated = filler.metadata().unwrap().blocks().saturating_mul(512);
+                    assert!(allocated >= offset, "fallocate extent was not materialized");
+                    assert!(
+                        after < free_now,
+                        "statvfs did not observe filler allocation"
+                    );
+                    println!(
+                        "reserve_fill_extent operation={operations} requested={request} allocated={allocated} free_after={after}"
+                    );
+                }
+                Err(errno) if errno == Errno::NOSPC => {
+                    enospc_seen = true;
+                    println!(
+                        "reserve_fill_enospc operation={} requested={} free={free_now}",
+                        operations + 1,
+                        request
+                    );
+                    break;
+                }
+                Err(errno) => panic!("fallocate filler failed unexpectedly: {errno}"),
             }
         }
-        assert!(written > 0);
-        let filler_sync = filler.sync_all();
-        if let Err(error) = filler_sync {
-            assert_eq!(error.raw_os_error(), Some(28), "only ENOSPC is expected");
+        if !enospc_seen {
+            filler.seek(SeekFrom::End(0)).unwrap();
+            let witness = [0x5a; 64 * 1024];
+            match filler.write(&witness) {
+                Ok(count) => println!("reserve_fill_write_witness=allocated count={count}"),
+                Err(error) if error.raw_os_error() == Some(28) => {
+                    enospc_seen = true;
+                    println!("reserve_fill_write_witness=enospc");
+                }
+                Err(error) => panic!("write witness failed unexpectedly: {error}"),
+            }
+            filler.sync_all().unwrap_or_else(|error| {
+                assert_eq!(
+                    error.raw_os_error(),
+                    Some(28),
+                    "only ENOSPC is expected while syncing the witness"
+                );
+            });
+            assert!(filler.metadata().unwrap().blocks() > 0);
         }
-        assert!(filler.metadata().unwrap().blocks() > 0);
         let free_before = free_bytes(dir.as_fd()).unwrap();
-        assert!(free_before < 64 * 1024);
+        assert!(
+            free_before < required_floor,
+            "real statvfs free bytes did not cross the declared floor: {free_before}"
+        );
+        println!(
+            "reserve_fill_complete operations={operations} allocated={offset} free_before_release={free_before} enospc_seen={enospc_seen}"
+        );
         drop(filler);
         let evidence =
-            release_for_raw(dir.as_fd(), db.as_fd(), &id, 512 * 1024, 64 * 1024).unwrap();
+            release_for_raw(dir.as_fd(), db.as_fd(), &id, 512 * 1024, required_floor).unwrap();
         assert!(evidence.released_bytes >= 512 * 1024);
-        assert!(evidence.free_after_bytes >= 64 * 1024);
+        assert!(evidence.free_after_bytes >= required_floor);
         assert!(evidence.free_after_bytes > free_before);
         assert_eq!(verify(dir.as_fd(), db.as_fd(), &id), Err(Error::Missing));
     }
