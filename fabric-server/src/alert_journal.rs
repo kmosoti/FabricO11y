@@ -162,6 +162,19 @@ impl AlertJournal {
     }
     /// Caller creates a private directory and supplies the immutable provision.
     pub fn open(dir: &Path, provision: Provision) -> Result<Self, JournalError> {
+        Self::open_inner(dir, provision, false)
+    }
+    /// Open a provisioned journal only; never initialize an absent or empty database.
+    /// A database requiring SQLite hot-journal recovery may be refused by the
+    /// read-only preflight and must be recovered through an explicit owner action.
+    pub fn open_existing(dir: &Path, provision: Provision) -> Result<Self, JournalError> {
+        Self::open_inner(dir, provision, true)
+    }
+    fn open_inner(
+        dir: &Path,
+        provision: Provision,
+        existing_only: bool,
+    ) -> Result<Self, JournalError> {
         if provision.version != 1
             || !valid_id(&provision.authority)
             || !valid_id(&provision.scope)
@@ -187,7 +200,9 @@ impl AlertJournal {
             return Err(JournalError::Invalid);
         }
         require_disk(&File::open(parent).map_err(|_| JournalError::Storage)?)?;
-        crate::ledger::private_dir(&dir).map_err(|_| JournalError::Storage)?;
+        if !existing_only {
+            crate::ledger::private_dir(&dir).map_err(|_| JournalError::Storage)?;
+        }
         let directory = File::from(
             rustix::fs::open(
                 &dir,
@@ -226,7 +241,7 @@ impl AlertJournal {
         }
         let file = OpenOptions::new()
             .write(true)
-            .create(true)
+            .create(!existing_only)
             .truncate(false)
             .mode(0o600)
             .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
@@ -239,9 +254,82 @@ impl AlertJournal {
         {
             return Err(JournalError::Storage);
         }
+        if existing_only && metadata.len() < 100 {
+            return Err(JournalError::Corrupt);
+        }
         drop(file);
-        let mut db = Connection::open(path).map_err(|_| JournalError::Storage)?;
-        db.execute_batch("PRAGMA journal_mode=PERSIST; PRAGMA synchronous=EXTRA; PRAGMA temp_store=MEMORY; CREATE TABLE IF NOT EXISTS alert_state(id INTEGER PRIMARY KEY CHECK(id=1), provision BLOB NOT NULL, version INTEGER NOT NULL, checkpoint BLOB NOT NULL); CREATE TABLE IF NOT EXISTS alert_events(id TEXT PRIMARY KEY, expected INTEGER NOT NULL, input BLOB NOT NULL, receipt BLOB NOT NULL);").map_err(|_| JournalError::Storage)?;
+        if existing_only {
+            // Reject WAL before opening SQLite: a WAL reader may create a sidecar.
+            use std::io::Read;
+            let fd = rustix::fs::open(
+                &path,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .map_err(|_| JournalError::Storage)?;
+            let mut file = File::from(fd);
+            let mut header = [0u8; 100];
+            file.read_exact(&mut header)
+                .map_err(|_| JournalError::Corrupt)?;
+            if &header[..16] != b"SQLite format 3\0" || header[18] != 1 || header[19] != 1 {
+                return Err(JournalError::Corrupt);
+            }
+            // Validate the immutable state without opening a writable SQLite handle.
+            // A hot journal that needs writes is refused instead of recovered here.
+            let check = Connection::open_with_flags(
+                &path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|_| JournalError::Storage)?;
+            let (count, bytes, version, checkpoint): (i64, Vec<u8>, i64, Vec<u8>) = check.query_row(
+                "SELECT (SELECT count(*) FROM alert_state),provision,version,checkpoint FROM alert_state WHERE id=1", [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            ).map_err(|_| JournalError::Corrupt)?;
+            if count != 1 || version < 0 || version as u64 > u64::from(provision.capacity) {
+                return Err(JournalError::Corrupt);
+            }
+            if bytes != encode(&provision)? {
+                return Err(JournalError::ScopeMismatch);
+            }
+            let checkpoint: Checkpoint = decode(&checkpoint)?;
+            Reducer::restore(provision.rule, checkpoint).map_err(|_| JournalError::Corrupt)?;
+            if (version == 0 && checkpoint != initial) || (version > 0 && checkpoint.last.is_none())
+            {
+                return Err(JournalError::Corrupt);
+            }
+            let (events, distinct, min, max): (i64, i64, Option<i64>, Option<i64>) = check.query_row(
+                "SELECT count(*),count(DISTINCT expected),min(expected),max(expected) FROM alert_events", [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            ).map_err(|_| JournalError::Corrupt)?;
+            if events != version
+                || distinct != version
+                || (version == 0 && (min.is_some() || max.is_some()))
+                || (version > 0 && (min != Some(0) || max != Some(version - 1)))
+            {
+                return Err(JournalError::Corrupt);
+            }
+        }
+        let mut db = if existing_only {
+            Connection::open_with_flags(
+                &path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+        } else {
+            Connection::open(&path)
+        }
+        .map_err(|_| JournalError::Storage)?;
+        if existing_only {
+            db.execute_batch(
+                "PRAGMA journal_mode=PERSIST; PRAGMA synchronous=EXTRA; PRAGMA temp_store=MEMORY;",
+            )
+            .map_err(|_| JournalError::Storage)?;
+        } else {
+            db.execute_batch("PRAGMA journal_mode=PERSIST; PRAGMA synchronous=EXTRA; PRAGMA temp_store=MEMORY; CREATE TABLE IF NOT EXISTS alert_state(id INTEGER PRIMARY KEY CHECK(id=1), provision BLOB NOT NULL, version INTEGER NOT NULL, checkpoint BLOB NOT NULL); CREATE TABLE IF NOT EXISTS alert_events(id TEXT PRIMARY KEY, expected INTEGER NOT NULL, input BLOB NOT NULL, receipt BLOB NOT NULL);").map_err(|_| JournalError::Storage)?;
+        }
         let page_size: u64 = db
             .pragma_query_value(None, "page_size", |r| r.get(0))
             .map_err(|_| JournalError::Storage)?;
@@ -256,12 +344,14 @@ impl AlertJournal {
         if pages != 8192 {
             return Err(JournalError::Storage);
         }
-        let bytes = encode(&provision)?;
-        db.execute(
-            "INSERT OR IGNORE INTO alert_state VALUES(1,?1,0,?2)",
-            params![bytes, encode(&initial)?],
-        )
-        .map_err(|_| JournalError::Storage)?;
+        if !existing_only {
+            let bytes = encode(&provision)?;
+            db.execute(
+                "INSERT OR IGNORE INTO alert_state VALUES(1,?1,0,?2)",
+                params![bytes, encode(&initial)?],
+            )
+            .map_err(|_| JournalError::Storage)?;
+        }
         let saved: Vec<u8> = db
             .query_row("SELECT provision FROM alert_state WHERE id=1", [], |r| {
                 r.get(0)
@@ -1023,6 +1113,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn existing_open_refuses_empty_database_without_initializing_it() {
+        let root = tempfile::tempdir_in(std::env::var_os("TMPDIR").expect("disk TMPDIR")).unwrap();
+        let path = root.path().join("journal");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let database = path.join("alert.sqlite");
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&database)
+            .unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let before = std::fs::read(&database).unwrap();
+        assert!(before.is_empty());
+        assert!(AlertJournal::open_existing(&path, provision(4)).is_err());
+        assert_eq!(std::fs::read(&database).unwrap(), before);
+        assert!(!path.join("alert.sqlite-journal").exists());
+        // Explicit provisioning still initializes, and existing-only then reads it.
+        let mut journal = AlertJournal::open(&path, provision(4)).unwrap();
+        let receipt = journal
+            .apply("auth", "scope", "one", 0, input(1, 1, 11))
+            .unwrap();
+        drop(journal);
+        let journal = AlertJournal::open_existing(&path, provision(4)).unwrap();
+        assert_eq!(journal.read("one").unwrap(), Some(receipt));
+    }
     #[test]
     fn disk_replay_fencing_and_bounded_intents() {
         let root = tempfile::tempdir_in(std::env::var_os("TMPDIR").expect("disk TMPDIR")).unwrap();

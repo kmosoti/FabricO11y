@@ -154,7 +154,7 @@ impl ServeConfig {
             return Err("alert inbox requires loopback listen".into());
         }
         // An inbox serves an already provisioned journal, not an implicit empty one.
-        // AlertJournal::open repeats the identity, private-directory and disk checks.
+        // AlertJournal::open_existing repeats identity, private-directory and disk checks.
         let metadata =
             fs::symlink_metadata(&inbox.journal_path).map_err(|_| "alert journal unavailable")?;
         if !metadata.is_dir()
@@ -173,8 +173,9 @@ impl ServeConfig {
         {
             return Err("alert journal unavailable".into());
         }
-        let journal = alert_journal::AlertJournal::open(&inbox.journal_path, inbox.provision)
-            .map_err(|_| "alert journal unavailable")?;
+        let journal =
+            alert_journal::AlertJournal::open_existing(&inbox.journal_path, inbox.provision)
+                .map_err(|_| "alert journal unavailable")?;
         let grants = inbox
             .readers
             .into_iter()
