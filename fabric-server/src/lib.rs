@@ -37,7 +37,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock, TryLockError,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -142,6 +142,8 @@ impl Drop for QueryGuard {
 }
 struct ReadState {
     pressure: AtomicBool,
+    canonical_active: AtomicUsize,
+    canonical_activity_generation: AtomicU64,
     queries: Arc<Mutex<QuerySlot>>,
     admission: FairMutex<()>,
     reader: Mutex<ledger::Reader>,
@@ -323,6 +325,8 @@ impl Server {
             let state = ledger.lock().map_err(|_| "canonical lock")?;
             Arc::new(ReadState {
                 pressure: AtomicBool::new(false),
+                canonical_active: AtomicUsize::new(0),
+                canonical_activity_generation: AtomicU64::new(0),
                 queries: Arc::new(Mutex::new(QuerySlot {
                     active: false,
                     id: String::new(),
@@ -382,9 +386,17 @@ impl Server {
         let projector = thread::spawn(move || {
             let result = (|| {
                 let mut last = Instant::now() - Duration::from_secs(2);
+                let mut quiet_generation =
+                    reads.canonical_activity_generation.load(Ordering::SeqCst);
+                let mut quiet_since = Instant::now();
                 while !stop.load(Ordering::SeqCst) {
                     if native
                         || last.elapsed() < Duration::from_secs(1)
+                        || !projector_foreground_quiet(
+                            &reads,
+                            &mut quiet_generation,
+                            &mut quiet_since,
+                        )
                         || !optional_admission(reads.pressure.load(Ordering::Acquire), false)
                     {
                         thread::sleep(Duration::from_millis(25));
@@ -395,13 +407,43 @@ impl Server {
                         .map_err(|_| "projection lock")?
                         .progress()
                         .checkpoint;
-                    // Baseline SQLite work shares one connection. This guard ends
-                    // before Parquet publication; native HTTP uses separate reads.
-                    let rows = match replay_ledger.lock().map_err(|_| "canonical lock")?.replay(
-                        checkpoint,
-                        8192,
-                        8 * 1024 * 1024,
-                    ) {
+                    // Optional replay never queues behind foreground custody. Check
+                    // activity before and after taking the fair permit because a
+                    // foreground caller announces itself before it can queue.
+                    let Some(admission) = reads.admission.try_lock() else {
+                        thread::sleep(Duration::from_millis(25));
+                        continue;
+                    };
+                    if !projector_foreground_quiet(&reads, &mut quiet_generation, &mut quiet_since)
+                    {
+                        drop(admission);
+                        thread::sleep(Duration::from_millis(25));
+                        continue;
+                    }
+                    let replay = match replay_ledger.try_lock() {
+                        Ok(ledger) => {
+                            if !projector_foreground_quiet(
+                                &reads,
+                                &mut quiet_generation,
+                                &mut quiet_since,
+                            ) {
+                                None
+                            } else {
+                                // A foreground call that begins after the final
+                                // idle observation may wait behind this one bounded
+                                // replay; an in-flight SQLite read cannot be preempted.
+                                Some(ledger.replay(checkpoint, 8192, 8 * 1024 * 1024))
+                            }
+                        }
+                        Err(TryLockError::WouldBlock) => None,
+                        Err(TryLockError::Poisoned(_)) => return Err("canonical lock".into()),
+                    };
+                    drop(admission);
+                    let Some(replay) = replay else {
+                        thread::sleep(Duration::from_millis(25));
+                        continue;
+                    };
+                    let rows = match replay {
                         Ok(rows) => rows,
                         Err(err) if retry_projector_pressure(&err) => {
                             thread::sleep(Duration::from_millis(25));
@@ -629,11 +671,58 @@ fn retry_projector_pressure(error: &str) -> bool {
                 error.contains(&msg)
             })
 }
+struct ForegroundActivity<'a> {
+    reads: &'a ReadState,
+}
+impl<'a> ForegroundActivity<'a> {
+    fn begin(reads: &'a ReadState) -> Self {
+        // Publish activity before its generation change so a sampled ticket is
+        // visible even if the caller pauses before it queues for admission.
+        reads.canonical_active.fetch_add(1, Ordering::SeqCst);
+        reads
+            .canonical_activity_generation
+            .fetch_add(1, Ordering::SeqCst);
+        Self { reads }
+    }
+}
+impl Drop for ForegroundActivity<'_> {
+    fn drop(&mut self) {
+        // Publish completion before clearing active, so a zero count cannot
+        // conceal the matching generation change from the projector sample.
+        self.reads
+            .canonical_activity_generation
+            .fetch_add(1, Ordering::SeqCst);
+        self.reads.canonical_active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+const PROJECTOR_QUIET_PERIOD: Duration = Duration::from_millis(25);
+fn projector_foreground_quiet(
+    reads: &ReadState,
+    quiet_generation: &mut u64,
+    quiet_since: &mut Instant,
+) -> bool {
+    // The matching generation samples bracket one SC count observation. The
+    // middle load is the idle check's linearization point.
+    let before = reads.canonical_activity_generation.load(Ordering::SeqCst);
+    let active = reads.canonical_active.load(Ordering::SeqCst);
+    let after = reads.canonical_activity_generation.load(Ordering::SeqCst);
+    if before != after || after != *quiet_generation {
+        *quiet_generation = after;
+        *quiet_since = Instant::now();
+        return false;
+    }
+    active == 0 && quiet_since.elapsed() >= PROJECTOR_QUIET_PERIOD
+}
+
 // FIFO admission prevents a hot writer from repeatedly bypassing a waiting
 // read. The inner standard mutex retains poisoning after a storage panic.
 struct CanonicalGuard<'a> {
     state: std::sync::MutexGuard<'a, Ledger>,
     _admission: FairMutexGuard<'a, ()>,
+    // Dropped after both storage guards so projector deferral covers the whole
+    // foreground custody transaction and queued admission interval.
+    _activity: ForegroundActivity<'a>,
 }
 impl std::ops::Deref for CanonicalGuard<'_> {
     type Target = Ledger;
@@ -650,6 +739,7 @@ fn canonical_state<'a>(
     ledger: &'a Arc<Mutex<Ledger>>,
     reads: &'a ReadState,
 ) -> Result<CanonicalGuard<'a>, String> {
+    let activity = ForegroundActivity::begin(reads);
     let admission = reads
         .admission
         .try_lock_for(Duration::from_millis(500))
@@ -658,6 +748,7 @@ fn canonical_state<'a>(
     Ok(CanonicalGuard {
         state,
         _admission: admission,
+        _activity: activity,
     })
 }
 
@@ -1662,6 +1753,75 @@ mod receipt_tests {
             Response::ProjectionReady { readiness } => readiness,
             other => panic!("unexpected probe response {other:?}"),
         }
+    }
+
+    #[test]
+    fn projector_defers_for_foreground_activity_then_catches_up_when_quiet() {
+        let (_root, server) = fixture();
+        let raw = r#" { "version":2,"registry":"fabrico11y/2","identity":{"producer":"projector-test","generation":"g","sequence":1},"timestamp_ns":1,"resource":"service","data":{"kind":"log","level":"info","message":"quiet catch-up"}} "#;
+        assert!(matches!(
+            call(
+                &server,
+                "alpha",
+                Request::Ingest {
+                    origin: "alpha".into(),
+                    records: vec![ForwardRecord {
+                        source_id: 1,
+                        raw: raw.into(),
+                    }],
+                }
+            )
+            .unwrap(),
+            Response::Committed { through: 1, .. }
+        ));
+        let Response::Rows { rows } = call(
+            &server,
+            "alpha",
+            Request::Read {
+                origin: "alpha".into(),
+                after: 0,
+                through: 1,
+                limit: 1,
+            },
+        )
+        .unwrap() else {
+            panic!("canonical readback")
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].raw, raw);
+
+        let reads = Arc::clone(&server.reads);
+        let projection = Arc::clone(&server.projection);
+        let stop = server.stop_handle();
+        // A foreground request announces itself before it queues for storage.
+        // Hold only that ticket so this also exercises a descheduled/pre-queue
+        // request without holding either canonical storage lock.
+        let foreground = ForegroundActivity::begin(&reads);
+        let worker = thread::spawn(move || server.serve());
+        let frontier = || {
+            projection
+                .lock()
+                .unwrap()
+                .progress()
+                .frontiers
+                .get("alpha")
+                .copied()
+                .unwrap_or(0)
+        };
+        thread::sleep(Duration::from_millis(300));
+        let held_frontier = frontier();
+        drop(foreground);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while frontier() < 1 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let caught_up_frontier = frontier();
+        stop.store(true, Ordering::SeqCst);
+        let served = worker.join().unwrap();
+        assert_eq!(held_frontier, 0);
+        assert_eq!(caught_up_frontier, 1);
+        assert!(served.is_ok(), "server failed: {served:?}");
     }
 
     #[test]
