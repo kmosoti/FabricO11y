@@ -327,6 +327,15 @@ pub enum Request {
         limit: u32,
         checkpoint: AlertInboxCheckpoint,
     },
+    /// Authenticated grant-bound initial alert page.
+    AlertInboxPageBound {
+        limit: u32,
+    },
+    /// Resume from an exact receipt within the authenticated grant's provision.
+    AlertInboxResumeBound {
+        limit: u32,
+        checkpoint: AlertInboxCheckpoint,
+    },
     RevokePlanCursors {
         scope: PlanScope,
     },
@@ -466,6 +475,15 @@ pub enum Response {
         next_cursor: Option<String>,
     },
     AlertInboxResumeGap,
+    AlertInboxPageBound {
+        version: u32,
+        authority: String,
+        principal: String,
+        provision: String,
+        through: u64,
+        entries: Vec<AlertInboxEntry>,
+        next_cursor: Option<String>,
+    },
     PlanCursorsRevoked,
     PlanSubscribed {
         subscription: String,

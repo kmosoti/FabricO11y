@@ -100,7 +100,36 @@ impl Operation for ResumeOperation {
         shape: Shape::Unary,
     };
 }
-const OPERATIONS: &[Descriptor] = &[InboxOperation::DESCRIPTOR, ResumeOperation::DESCRIPTOR];
+struct BoundPageOperation;
+impl Operation for BoundPageOperation {
+    type Request = u32;
+    type Response = Result<Response, String>;
+    const DESCRIPTOR: Descriptor = Descriptor {
+        protocol: "fabric.canonical",
+        protocol_version: 1,
+        operation: "alert_inbox_page_bound",
+        operation_version: 1,
+        shape: Shape::Unary,
+    };
+}
+struct BoundResumeOperation;
+impl Operation for BoundResumeOperation {
+    type Request = (u32, AlertInboxCheckpoint);
+    type Response = Result<Response, String>;
+    const DESCRIPTOR: Descriptor = Descriptor {
+        protocol: "fabric.canonical",
+        protocol_version: 1,
+        operation: "alert_inbox_resume_bound",
+        operation_version: 1,
+        shape: Shape::Unary,
+    };
+}
+const OPERATIONS: &[Descriptor] = &[
+    InboxOperation::DESCRIPTOR,
+    ResumeOperation::DESCRIPTOR,
+    BoundPageOperation::DESCRIPTOR,
+    BoundResumeOperation::DESCRIPTOR,
+];
 impl Runtime {
     pub fn new(config: AlertInboxConfig) -> Result<Self, String> {
         Ok(Self {
@@ -256,6 +285,66 @@ impl Runtime {
                 self.response(authority, principal, provision, version, page)
             },
         )
+    }
+    /// A separate response shape preserves legacy page consumers while asserting
+    /// the authenticated grant identity on every successful page.
+    pub fn bound_page(
+        &self,
+        authority: &str,
+        principal: &str,
+        provision: &str,
+        limit: u32,
+        checkpoint: Option<AlertInboxCheckpoint>,
+    ) -> Result<Response, String> {
+        let registry = Registry::new(OPERATIONS).map_err(|_| "alert operation registry")?;
+        let response = if let Some(checkpoint) = checkpoint {
+            registry
+                .negotiate::<BoundResumeOperation>(
+                    "fabric.canonical",
+                    1,
+                    "alert_inbox_resume_bound",
+                    1,
+                )
+                .map_err(|_| "unsupported alert operation")?
+                .call((limit, checkpoint), |(limit, checkpoint)| {
+                    self.resume(authority, principal, provision, 1, limit, checkpoint)
+                })?
+        } else {
+            registry
+                .negotiate::<BoundPageOperation>("fabric.canonical", 1, "alert_inbox_page_bound", 1)
+                .map_err(|_| "unsupported alert operation")?
+                .call(limit, |limit| {
+                    self.page(authority, principal, provision, 1, limit, None)
+                })?
+        };
+        match response {
+            Response::AlertInboxResumeGap => Ok(Response::AlertInboxResumeGap),
+            Response::AlertInboxPage {
+                version: 1,
+                through,
+                entries,
+                next_cursor,
+            } => {
+                let response = Response::AlertInboxPageBound {
+                    version: 1,
+                    authority: authority.into(),
+                    principal: principal.into(),
+                    provision: provision.into(),
+                    through,
+                    entries,
+                    next_cursor,
+                };
+                if serde_json::to_vec(&response)
+                    .map_err(|_| "alert inbox encoding")?
+                    .len()
+                    > 256 * 1024
+                {
+                    return Err("alert inbox response limit".into());
+                }
+                Ok(response)
+            }
+            _ => Err("alert inbox unavailable".into()),
+        }
     }
     fn response(
         &self,
