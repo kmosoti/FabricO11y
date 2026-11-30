@@ -151,7 +151,8 @@ fn prepare_issuer_schema(tx: &Transaction<'_>) -> Result<(), String> {
 }
 fn activation(tx: &Transaction<'_>) -> Result<Option<Activation>, String> {
     tx.query_row(
-        "SELECT epoch,policy,reserve_bytes,byte_limit FROM issuer_activation WHERE singleton=1",
+        "SELECT epoch,CASE WHEN typeof(policy)='blob' AND octet_length(policy)=32 THEN policy END,
+         reserve_bytes,byte_limit FROM issuer_activation WHERE singleton=1",
         [],
         |row| {
             Ok(Activation {
@@ -170,11 +171,27 @@ fn reserve_identity(tx: &Transaction<'_>) -> Result<super::issuer_reserve::Ident
     let Some(active) = activation(tx)? else {
         return Err("issuer raw reserve unavailable; new commits refused".into());
     };
-    let row = tx.query_row(
-        "SELECT device,inode,file_bytes,capacity_bytes,generation FROM issuer_reserve_identity WHERE singleton=1",
-        [],
-        |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, Vec<u8>>(3)?, r.get::<_, Vec<u8>>(4)?)),
-    ).optional().map_err(|_| "issuer raw reserve unavailable; new commits refused".to_owned())?;
+    let row = tx
+        .query_row(
+            "SELECT device,inode,file_bytes,capacity_bytes,generation FROM issuer_reserve_identity
+         WHERE singleton=1 AND typeof(device)='blob' AND octet_length(device)=8
+         AND typeof(inode)='blob' AND octet_length(inode)=8
+         AND typeof(file_bytes)='blob' AND octet_length(file_bytes)=8
+         AND typeof(capacity_bytes)='blob' AND octet_length(capacity_bytes)=8
+         AND typeof(generation)='blob' AND octet_length(generation)=16",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                    r.get::<_, Vec<u8>>(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| "issuer raw reserve unavailable; new commits refused".to_owned())?;
     let Some((device, inode, file_bytes, capacity_bytes, generation)) = row else {
         return Err("issuer raw reserve unavailable; new commits refused".into());
     };
@@ -421,19 +438,38 @@ fn read_issuer_roster(
     if !exists {
         return Ok(None);
     }
-    let row = tx.query_row(
-        "SELECT r.body,r.receipt,r.ordinal,r.request_sha256,r.record_sha256,s.origin
+    let row = tx
+        .query_row(
+            "SELECT r.body,r.receipt,r.ordinal,r.request_sha256,r.record_sha256,s.origin
          FROM issuer_record r JOIN issuer_scope s ON s.epoch=r.epoch AND s.name=r.scope
          WHERE r.epoch=?1 AND r.scope=?2 AND r.kind=4 AND r.object_id=?3
          AND r.ordinal<=s.frontier AND r.principal=?4 AND r.command_id=?5
-         AND length(r.body) BETWEEN 1 AND 4096 AND length(CAST(r.receipt AS BLOB)) BETWEEN 1 AND 4096
-         AND length(CAST(s.origin AS BLOB)) BETWEEN 1 AND 128",
-        params![active.epoch,scope,key,ROSTER_PRINCIPAL,roster_command(&key)],
-        |row| Ok((
-            row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?, row.get::<_, u64>(2)?,
-            row.get::<_, Vec<u8>>(3)?, row.get::<_, Vec<u8>>(4)?, row.get::<_, String>(5)?,
-        )),
-    ).optional().map_err(err)?.ok_or("corrupt issuer roster")?;
+         AND typeof(r.body)='blob' AND octet_length(r.body) BETWEEN 1 AND 4096
+         AND typeof(r.receipt)='text' AND octet_length(r.receipt) BETWEEN 1 AND 4096
+         AND typeof(r.request_sha256)='blob' AND octet_length(r.request_sha256)=32
+         AND typeof(r.record_sha256)='blob' AND octet_length(r.record_sha256)=32
+         AND typeof(s.origin)='text' AND octet_length(s.origin) BETWEEN 1 AND 128",
+            params![
+                active.epoch,
+                scope,
+                key,
+                ROSTER_PRINCIPAL,
+                roster_command(&key)
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, u64>(2)?,
+                    row.get::<_, Vec<u8>>(3)?,
+                    row.get::<_, Vec<u8>>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(err)?
+        .ok_or("corrupt issuer roster")?;
     let (body, saved, ordinal, command_sha, record_sha, origin) = row;
     let roster: IssuerRoster =
         serde_json::from_slice(&body).map_err(|_| "corrupt issuer roster")?;
@@ -486,9 +522,9 @@ fn validate_roster(roster: &IssuerRoster) -> Result<(), String> {
 fn audit_rosters(tx: &Transaction<'_>, authority: &str, active: &Activation) -> Result<(), String> {
     let mut records = tx
         .prepare(
-            "SELECT scope,object_id FROM issuer_record WHERE epoch=?1 AND kind=4
-         AND length(CAST(scope AS BLOB)) BETWEEN 1 AND 128
-         AND length(CAST(object_id AS BLOB)) BETWEEN 3 AND 149 LIMIT 257",
+            "SELECT CASE WHEN typeof(scope)='text' AND octet_length(scope) BETWEEN 1 AND 128 THEN scope END,
+         CASE WHEN typeof(object_id)='text' AND octet_length(object_id) BETWEEN 3 AND 149 THEN object_id END
+         FROM issuer_record WHERE epoch=?1 AND kind=4 LIMIT 257",
         )
         .map_err(err)?;
     let keys = records
@@ -684,7 +720,8 @@ impl Ledger {
                 return Err("invalid issuer scope capacity".into());
             }
             let old: Option<(String, u32, u64)> = tx.query_row(
-                "SELECT origin,row_limit,byte_limit FROM issuer_scope WHERE epoch=?1 AND name=?2",
+                "SELECT CASE WHEN typeof(origin)='text' AND octet_length(origin) BETWEEN 1 AND 128 THEN origin END,
+                 row_limit,byte_limit FROM issuer_scope WHERE epoch=?1 AND name=?2",
                 params![requested.epoch, scope.name],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             ).optional().map_err(err)?;
@@ -726,9 +763,17 @@ impl Ledger {
             .iter()
             .map(|p| p.binding.principal.as_str())
             .collect();
-        let mut prior = tx.prepare("SELECT principal FROM issuer_principal WHERE epoch=?1 AND active=1 ORDER BY principal LIMIT 129").map_err(err)?;
+        // An invalid stored key must fail the whole provision, including revocation.
+        // A projection keeps the row visible while bounding what SQLite returns.
+        let mut prior = tx.prepare(
+            "SELECT CASE WHEN typeof(principal)='text' AND octet_length(principal) BETWEEN 1 AND 128
+             THEN principal END FROM issuer_principal WHERE epoch=?1 AND active=1 LIMIT ?2",
+        ).map_err(err)?;
         let active = prior
-            .query_map([requested.epoch], |row| row.get::<_, String>(0))
+            .query_map(
+                params![requested.epoch, MAX_PERSISTED_PRINCIPALS + 1],
+                |row| row.get::<_, Option<String>>(0),
+            )
             .map_err(err)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(err)?;
@@ -737,6 +782,9 @@ impl Ledger {
             return Err("issuer principal retention limit".into());
         }
         for principal in active {
+            let principal = principal
+                .filter(|name| roster_id(name))
+                .ok_or("invalid persisted issuer principal")?;
             if !configured.contains(principal.as_str()) {
                 tx.execute(
                     "UPDATE issuer_principal SET active=0 WHERE epoch=?1 AND principal=?2",
@@ -781,7 +829,8 @@ impl Ledger {
             .ok_or("issuer request denied")?;
         let grant = current_grant(&tx, peer)?.ok_or("issuer request denied")?;
         let scope = tx.query_row(
-            "SELECT origin,row_limit,byte_limit,frontier,used_bytes FROM issuer_scope WHERE epoch=?1 AND name=?2",
+            "SELECT CASE WHEN typeof(origin)='text' AND octet_length(origin) BETWEEN 1 AND 128 THEN origin END,
+             row_limit,byte_limit,frontier,used_bytes FROM issuer_scope WHERE epoch=?1 AND name=?2",
             params![active.epoch, peer.scope],
             |row| Ok(Scope {
                 origin: row.get(0)?, row_limit: row.get(1)?, byte_limit: row.get(2)?,
@@ -791,7 +840,8 @@ impl Ledger {
         let decision = issuer::decide(peer, &grant, request, scope.frontier, |key| {
             let found: Option<(Vec<u8>, u64)> = tx
                 .query_row(
-                    "SELECT request_sha256,ordinal FROM issuer_record
+                    "SELECT CASE WHEN typeof(request_sha256)='blob' AND octet_length(request_sha256)=32
+                     THEN request_sha256 END,ordinal FROM issuer_record
                  WHERE epoch=?1 AND scope=?2 AND principal=?3 AND command_id=?4",
                     params![key.restore_epoch, key.scope, key.principal, key.command_id],
                     |row| Ok((row.get(0)?, row.get(1)?)),
@@ -985,7 +1035,13 @@ fn provision_principal(
     }
     let old: Option<StoredPrincipal> = tx
         .query_row(
-        "SELECT scope,generation,credential_sha256,active,can_submit,can_disclose,can_freeze,can_seal_review,can_accept_review,review_actor,review_team
+        "SELECT CASE WHEN typeof(scope)='text' AND octet_length(scope) BETWEEN 1 AND 128 THEN scope END,
+         generation,CASE WHEN typeof(credential_sha256)='blob' AND octet_length(credential_sha256)=32
+             THEN credential_sha256 END,active,can_submit,can_disclose,can_freeze,can_seal_review,can_accept_review,
+         CASE WHEN review_actor IS NULL OR (typeof(review_actor)='blob' AND octet_length(review_actor)=32)
+             THEN review_actor ELSE 0 END,
+         CASE WHEN review_team IS NULL OR (typeof(review_team)='blob' AND octet_length(review_team)=32)
+             THEN review_team ELSE 0 END
          FROM issuer_principal WHERE epoch=?1 AND principal=?2",
             params![epoch, b.principal],
             |r| {
@@ -1072,31 +1128,28 @@ fn provision_principal(
 
 fn current_grant(tx: &Transaction<'_>, peer: &Binding) -> Result<Option<Grant>, String> {
     tx.query_row(
-        "SELECT p.scope,p.generation,p.active,p.can_submit,p.can_disclose,m.value,p.can_freeze,p.review_actor IS NOT NULL,p.can_seal_review,p.can_accept_review
-         FROM issuer_principal AS p JOIN meta AS m ON m.key='authority'
-         WHERE p.epoch=?1 AND p.principal=?2 AND p.active=1 AND p.scope=?3 AND p.generation=?4",
+        "SELECT p.can_submit,p.can_disclose,p.can_freeze,p.review_actor IS NOT NULL,p.can_seal_review,p.can_accept_review
+         FROM issuer_principal AS p JOIN meta AS m ON m.key='authority' AND m.value=?5
+         WHERE p.epoch=?1 AND p.principal=?2 AND p.active=1 AND p.scope=?3 AND p.generation=?4
+         AND p.can_submit IN (0,1) AND p.can_disclose IN (0,1) AND p.can_freeze IN (0,1)
+         AND p.can_seal_review IN (0,1) AND p.can_accept_review IN (0,1)",
         params![
             peer.restore_epoch,
             peer.principal,
             peer.scope,
-            peer.credential_generation
+            peer.credential_generation,
+            peer.receiver
         ],
         |r| {
             Ok(Grant {
-                binding: Binding {
-                    receiver: r.get(5)?,
-                    scope: r.get(0)?,
-                    restore_epoch: peer.restore_epoch,
-                    principal: peer.principal.clone(),
-                    credential_generation: r.get(1)?,
-                },
-                active: r.get(2)?,
-                submit_corpus: r.get(3)?,
-                disclose_receipts: r.get(4)?,
-                freeze_snapshot: r.get(6)?,
-                write_review: r.get(7)?,
-                seal_review: r.get(8)?,
-                accept_review: r.get(9)?,
+                binding: peer.clone(),
+                active: true,
+                submit_corpus: r.get(0)?,
+                disclose_receipts: r.get(1)?,
+                freeze_snapshot: r.get(2)?,
+                write_review: r.get(3)?,
+                seal_review: r.get(4)?,
+                accept_review: r.get(5)?,
             })
         },
     )
@@ -1114,8 +1167,10 @@ fn read_record_in_transaction(
             "SELECT r.body,r.receipt,r.ordinal,r.principal,r.command_id,s.frontier FROM issuer_record AS r
              JOIN issuer_scope AS s ON s.epoch=r.epoch AND s.name=r.scope
              WHERE r.epoch=?1 AND r.scope=?2 AND r.kind=?3 AND r.record_sha256=?4 AND r.ordinal=?5
-             AND length(r.body) BETWEEN 1 AND ?6 AND length(r.receipt) BETWEEN 1 AND 4096
-             AND length(r.principal) BETWEEN 1 AND 128 AND length(r.command_id) BETWEEN 1 AND 128",
+             AND typeof(r.body)='blob' AND octet_length(r.body) BETWEEN 1 AND ?6
+             AND typeof(r.receipt)='text' AND octet_length(r.receipt) BETWEEN 1 AND 4096
+             AND typeof(r.principal)='text' AND octet_length(r.principal) BETWEEN 1 AND 128
+             AND typeof(r.command_id)='text' AND octet_length(r.command_id) BETWEEN 1 AND 128",
             params![active.epoch, peer.scope, request.kind.tag(), request.record_sha256.as_slice(), request.ordinal, issuer::MAX_RECORD_BYTES],
             |r| Ok(StoredRecord { body: r.get(0)?, receipt: r.get(1)?, ordinal: r.get(2)?, principal: r.get(3)?,
                 command_id: r.get(4)?, frontier: r.get(5)? }),
@@ -1184,7 +1239,8 @@ fn retained_source(
     let original: Option<(Vec<u8>, String)> = tx
         .query_row(
             "SELECT raw,raw_hash FROM records WHERE published=1 AND origin=?1 AND source_id=?2
-         AND raw_len BETWEEN 1 AND ?3 AND length(raw)=raw_len AND length(raw_hash)=64",
+         AND raw_len BETWEEN 1 AND ?3 AND typeof(raw)='blob' AND octet_length(raw)=raw_len
+         AND typeof(raw_hash)='text' AND octet_length(raw_hash)=64",
             params![origin, source_id, observation::MAX_FRAME],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -1303,12 +1359,19 @@ fn validate_parents(
     if revision.parents.len() > MAX_PARENTS {
         return Err("issuer parent limit".into());
     }
-    let mut statement = tx.prepare_cached("SELECT object_id FROM issuer_record WHERE epoch=?1 AND scope=?2 AND kind=?3 AND record_sha256=?4").map_err(err)?;
+    let mut statement = tx.prepare_cached("SELECT CASE WHEN typeof(object_id)='text' AND octet_length(object_id) BETWEEN 1 AND ?5
+         THEN object_id END FROM issuer_record WHERE epoch=?1 AND scope=?2 AND kind=?3 AND record_sha256=?4").map_err(err)?;
     let mut objects = BTreeMap::new();
     for parent in &revision.parents {
         let object: Option<String> = statement
             .query_row(
-                params![epoch, scope, RecordKind::Revision.tag(), parent.as_slice()],
+                params![
+                    epoch,
+                    scope,
+                    RecordKind::Revision.tag(),
+                    parent.as_slice(),
+                    issuer::MAX_RECORD_BYTES
+                ],
                 |r| r.get(0),
             )
             .optional()
@@ -1417,6 +1480,69 @@ mod roster_read_tests {
             read_issuer_roster(&tx, "receiver", &active, "scope", "cluster", 1).unwrap(),
             Some((roster, original))
         );
+    }
+
+    #[test]
+    fn malformed_active_principal_rolls_back_reprovision() {
+        use crate::issuer_config::IssuerScope;
+
+        let scratch = std::env::var_os("TMPDIR").expect("disk-backed test scratch");
+        let temp = tempfile::tempdir_in(scratch).unwrap();
+        let mut ledger = Ledger::open(temp.path(), 32 * 1024 * 1024).unwrap();
+        let mut profile = IssuerProvision {
+            restore_epoch: 1,
+            policy_sha256: [7; 32],
+            physical_reserve_bytes: 512 * 1024,
+            aggregate_bytes: 1024 * 1024,
+            scopes: vec![IssuerScope {
+                name: "initial".into(),
+                allowed_origin: "origin".into(),
+                max_bytes: 4096,
+                max_rows: 2,
+                principals: vec![],
+            }],
+            rosters: vec![],
+        };
+        ledger.provision_issuer(&profile, &[]).unwrap();
+        let mut new_scope = profile.scopes[0].clone();
+        new_scope.name = "later".into();
+        profile.scopes.push(new_scope);
+
+        for name in ["é".repeat(128), "bad/principal".to_owned()] {
+            ledger.conn.execute(
+                "INSERT INTO issuer_principal VALUES (1,?1,'initial',1,zeroblob(32),1,0,0,0,0,0,NULL,NULL)",
+                [&name],
+            ).unwrap();
+            assert_eq!(
+                ledger.provision_issuer(&profile, &[]).unwrap_err(),
+                "invalid persisted issuer principal"
+            );
+            let scopes: u64 = ledger
+                .conn
+                .query_row("SELECT count(*) FROM issuer_scope", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(scopes, 1, "the newly staged scope must roll back");
+            let active: bool = ledger
+                .conn
+                .query_row(
+                    "SELECT active FROM issuer_principal WHERE epoch=1 AND principal=?1",
+                    [&name],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                active,
+                "provision must refuse rather than silently revoking a malformed row"
+            );
+            ledger
+                .conn
+                .execute(
+                    "DELETE FROM issuer_principal WHERE epoch=1 AND principal=?1",
+                    [&name],
+                )
+                .unwrap();
+        }
+        ledger.provision_issuer(&profile, &[]).unwrap();
     }
 
     #[test]

@@ -122,8 +122,8 @@ fn review_history(
 ) -> Result<History, String> {
     let mut query = tx
         .prepare(
-            "SELECT ordinal,CASE WHEN length(record_sha256)=32 THEN record_sha256 END,
-         CASE WHEN length(CAST(object_id AS BLOB))=64 THEN object_id END
+            "SELECT ordinal,CASE WHEN typeof(record_sha256)='blob' AND octet_length(record_sha256)=32 THEN record_sha256 END,
+         CASE WHEN typeof(object_id)='text' AND octet_length(object_id)=64 THEN object_id END
          FROM issuer_record WHERE epoch=?1 AND scope=?2 AND kind=6 AND ordinal<=?3
          ORDER BY ordinal LIMIT ?4",
         )
@@ -188,7 +188,7 @@ fn latest(
     snapshot: &IssuedRef,
 ) -> Result<Option<IssuedRef>, String> {
     tx.query_row(
-        "SELECT ordinal,CASE WHEN length(record_sha256)=32 THEN record_sha256 END
+        "SELECT ordinal,CASE WHEN typeof(record_sha256)='blob' AND octet_length(record_sha256)=32 THEN record_sha256 END
          FROM issuer_record WHERE epoch=?1 AND scope=?2 AND kind=?3 AND object_id=?4
          ORDER BY ordinal DESC LIMIT 1",
         params![active.epoch, peer.scope, kind.tag(), snapshot_key(snapshot)],
@@ -211,12 +211,22 @@ pub(super) fn validate(
         .map_err(|_| "invalid review contribution binding")?;
     let contribution =
         decode_contribution(&binding.contribution).map_err(|_| "invalid review contribution")?;
-    let attribution: Option<(Vec<u8>, Vec<u8>)> = tx.query_row(
-        "SELECT review_actor,review_team FROM issuer_principal WHERE epoch=?1 AND principal=?2
-         AND scope=?3 AND generation=?4 AND active=1 AND length(review_actor)=32 AND length(review_team)=32",
-        params![active.epoch,peer.principal,peer.scope,peer.credential_generation],
-        |r| Ok((r.get(0)?,r.get(1)?)),
-    ).optional().map_err(super::err)?;
+    let attribution: Option<(Vec<u8>, Vec<u8>)> = tx
+        .query_row(
+            "SELECT review_actor,review_team FROM issuer_principal WHERE epoch=?1 AND principal=?2
+         AND scope=?3 AND generation=?4 AND active=1
+         AND typeof(review_actor)='blob' AND octet_length(review_actor)=32
+         AND typeof(review_team)='blob' AND octet_length(review_team)=32",
+            params![
+                active.epoch,
+                peer.principal,
+                peer.scope,
+                peer.credential_generation
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(super::err)?;
     let (actor, team) = attribution.ok_or("issuer request denied")?;
     if contribution.actor.0 != actor.as_slice()
         || contribution.principal != principal_id(peer)
