@@ -546,6 +546,16 @@ mod tests {
         );
         let (status, body) =
             request(&activity_socket, Some("https://example.test"), &activity).await;
+        if status != 200 {
+            let probe = serde_json::from_value(activity.clone()).unwrap();
+            eprintln!(
+                "resume diagnostic: {:?}",
+                call(
+                    "synthetic-reader-secret",
+                    CanonicalRequest::Query { request: probe }
+                )
+            );
+        }
         assert_eq!(status, 200, "{body}");
         let second: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(second["rows"][0]["bucket_start_ns"], "1000000000");
