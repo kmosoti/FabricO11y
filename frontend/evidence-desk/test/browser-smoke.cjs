@@ -99,6 +99,29 @@ async function wait(fn, ms=10000) { const end=Date.now()+ms; let last; while(Dat
     const find=async selector=>(await cmd('POST','/element',{using:'css selector',value:selector}))['element-6066-11e4-a52e-4f735466cecf'];
     const ref=id=>({'element-6066-11e4-a52e-4f735466cecf':id});
     const keys=(id,text)=>cmd('POST',`/element/${id}/value`,{text});
+    // Audit the populated interaction states, including content rendered after a query.
+    const axeSource = fs.readFileSync(require.resolve('axe-core/axe.min.js'), 'utf8');
+    async function checkAccessibility(state) {
+      const result = await cmd('POST', '/execute/async', {
+        script: `
+          const done = arguments[0];
+          axe.run(document, {
+            runOnly: {type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa']},
+          }).then(result => done({
+            violations: result.violations.map(rule => ({
+              rule: rule.id, targets: rule.nodes.map(node => node.target),
+            })),
+            incomplete: result.incomplete.map(rule => rule.id),
+          })).catch(error => done({error: String(error)}));
+        `,
+        args: [],
+      });
+      assert.ok(!result.error, state + ': ' + result.error);
+      assert.deepEqual(result.violations, [], state + ': ' + JSON.stringify(result.violations));
+      if (result.incomplete.length) {
+        console.log(state + ' needs manual review for ' + result.incomplete.join(', '));
+      }
+    }
     const status=()=>js("return document.querySelector('[role=status]')?.textContent");
     await cmd('POST','/timeouts',{implicit:0,pageLoad:15000,script:5000});
     await cmd('POST','/window/rect',{width:1200,height:850});
@@ -124,6 +147,8 @@ async function wait(fn, ms=10000) { const end=Date.now()+ms; let last; while(Dat
     const run='00000000-0000-4000-8000-000000000001'; let button=await find('button.row');
     await js('arguments[0].focus()',ref(button)); await keys(button,'\uE007');
     await wait(async()=>requests.at(-1)?.operation?.operation==='run_summary' && await status()==='Results ready');
+    await js(axeSource);
+    await checkAccessibility('Run summary');
     assert.deepEqual(requests.at(-1).snapshot,{alpha:'3'}); assert.equal(requests.at(-1).filter.run.run_id,run); assert.equal(requests.at(-1).cursor,null);
     assert.ok(await js("return document.querySelector('.results .section-title span').textContent.trim() === '1 run' && document.querySelector('.row').textContent.includes('1 observation · 0 errors')"));
     assert.ok(await js("return !document.querySelector('.summary').textContent.includes('Choose a run') && document.querySelector('.coverage').textContent.includes('Pagination complete') && document.querySelector('.coverage').textContent.includes('gap-1')"));
@@ -137,6 +162,7 @@ async function wait(fn, ms=10000) { const end=Date.now()+ms; let last; while(Dat
       cmd: 'Emulation.setDeviceMetricsOverride',
       params: {width:320, height:800, deviceScaleFactor:1, mobile:true},
     });
+    await checkAccessibility('Narrow run summary');
     const widths = await js('return [document.documentElement.scrollWidth, document.documentElement.clientWidth]');
     assert.equal(widths[1], 320, `unexpected viewport ${widths}`);
     assert.ok(widths[0] <= widths[1] + 1, `horizontal overflow ${widths}`);
