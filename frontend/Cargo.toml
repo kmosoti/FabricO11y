@@ -1,5 +1,5 @@
 [workspace]
-members = ["fabric-app-core", "fabric-ui-dom", "parity"]
+members = ["fabric-app-core", "fabric-app-wasm", "fabric-ui-dom", "parity"]
 default-members = ["fabric-app-core"]
 resolver = "3"
 

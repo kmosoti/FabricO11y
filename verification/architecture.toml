@@ -2,7 +2,7 @@
 [headless]
 roots = ["fabric-cli", "fabric-client", "fabric-mcp", "fabric-server"]
 renderer_families = ["leptos", "tauri", "wgpu"]
-optional_packages = ["fabric-ui-dom", "fabric-ui-gateway-core", "fabric-app-core", "fabric-app-parity"]
+optional_packages = ["fabric-ui-dom", "fabric-ui-gateway-core", "fabric-app-core", "fabric-app-parity", "fabric-app-wasm"]
 
 # Direct dependency boundaries, including test dependencies.
 [crates]
@@ -28,6 +28,7 @@ xtask = ["serde", "serde_json", "tempfile", "toml", "proc-macro2", "arrow-array"
 # Independently locked optional workspaces; direct dependencies include tests.
 [optional_crates]
 fabric-app-core = ["fabric-query-contract", "serde", "serde_json"]
+fabric-app-wasm = ["fabric-app-core", "fabric-query-contract", "serde", "serde_json"]
 fabric-app-parity = ["fabric-app-core", "fabric-query-contract", "serde_json"]
 fabric-ui-dom = ["fabric-app-core", "fabric-query-contract", "leptos", "serde_json", "wasm-bindgen", "wasm-bindgen-futures", "js-sys", "web-sys"]
 fabric-ui-gateway-core = ["fabric", "fabric-client", "fabric-query-contract", "serde_json", "tokio", "hyper", "hyper-util", "http-body-util", "tempfile", "fabric-server"]
