@@ -1488,7 +1488,7 @@ mod roster_read_tests {
 
         let scratch = std::env::var_os("TMPDIR").expect("disk-backed test scratch");
         let temp = tempfile::tempdir_in(scratch).unwrap();
-        let mut ledger = Ledger::open(temp.path(), 32 * 1024 * 1024).unwrap();
+        let mut ledger = Ledger::open(&temp.path().join("ledger"), 32 * 1024 * 1024).unwrap();
         let mut profile = IssuerProvision {
             restore_epoch: 1,
             policy_sha256: [7; 32],
