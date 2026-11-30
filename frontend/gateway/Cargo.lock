@@ -1270,6 +1270,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "fabric-colloquium"
+version = "0.2.0-rc.1"
+
+[[package]]
 name = "fabric-core"
 version = "0.2.0-rc.1"
 dependencies = [
@@ -1349,6 +1353,7 @@ dependencies = [
  "chrono",
  "fabric",
  "fabric-alert",
+ "fabric-colloquium",
  "fabric-corpus",
  "fabric-evidence",
  "fabric-ops",
