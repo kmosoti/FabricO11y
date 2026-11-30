@@ -1,4 +1,24 @@
-# Portable application state
+# Optional investigation frontend
+
+## Evidence desk
+
+Build the shared reducer first. From the repository root on Fedora run the
+following with Rust 1.100.0, the `wasm32-unknown-unknown` target and Node 26.
+
+```sh
+export TMPDIR=/data/tmp CARGO_TARGET_DIR=/data/cargo-target
+frontend/evidence-desk/build-wasm.sh
+(cd frontend/evidence-desk && npm ci && npm run check && npm run build && npm run build:desktop && npm test)
+```
+
+Serve `frontend/evidence-desk/dist/` as a static site on the same origin as
+the authorized query gateway. Configure the authority and source scope in
+the desk. Results, the selected run and its recorded coverage come from the
+same Rust state machine used for native fixtures. The desktop-mode assets in
+`frontend/evidence-desk/dist-desktop/` use the native query command.
+Install the optional [public PWA shell](pwa/README.md) separately.
+
+## Portable application state
 
 This separate Cargo workspace contains `fabric-app-core`, a Sans-I/O reducer
 for the existing `ListRuns` and `RunSummary` query contracts. The same reducer
