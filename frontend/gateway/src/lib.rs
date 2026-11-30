@@ -4,7 +4,7 @@
 use fabric::canonical::{Request, Response};
 use fabric_client::FabricQueryClient;
 use fabric_query_contract::{
-    API_VERSION, Operation, QueryRequest, QueryResponse, TRANSFORM_VERSION,
+    API_VERSION, ActivityBucket, Operation, QueryRequest, QueryResponse, TRANSFORM_VERSION,
 };
 use std::{collections::BTreeSet, time::Duration};
 
@@ -24,6 +24,7 @@ pub enum Error {
 pub struct QueryPolicy {
     authority: String,
     sources: BTreeSet<String>,
+    activity_holder: Option<String>,
 }
 impl QueryPolicy {
     pub fn new(authority: String, sources: Vec<String>) -> Result<Self, Error> {
@@ -40,7 +41,32 @@ impl QueryPolicy {
         if sources.len() != len {
             return Err(Error::InvalidConfiguration);
         }
-        Ok(Self { authority, sources })
+        Ok(Self {
+            authority,
+            sources,
+            activity_holder: None,
+        })
+    }
+
+    /// Provision one holder whose separately authenticated proxy exclusively
+    /// owns this socket. The operator must ensure sources are not shared across
+    /// tenants with different rights; holder identity is never read from HTTP.
+    pub fn for_activity(
+        authority: String,
+        sources: Vec<String>,
+        holder: String,
+    ) -> Result<Self, Error> {
+        if holder.is_empty()
+            || holder.len() > 128
+            || !holder
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
+        {
+            return Err(Error::InvalidConfiguration);
+        }
+        let mut policy = Self::new(authority, sources)?;
+        policy.activity_holder = Some(holder);
+        Ok(policy)
     }
 
     /// Strictly decode a bounded request before consulting the canonical backend.
@@ -52,7 +78,9 @@ impl QueryPolicy {
             serde_json::from_slice(bytes).map_err(|_| Error::InvalidRequest)?;
         q.validate().map_err(|_| Error::InvalidRequest)?;
         if q.authority.as_deref() != Some(&self.authority)
-            || !matches!(q.operation, Operation::ListRuns | Operation::RunSummary)
+            || !(matches!(q.operation, Operation::ListRuns | Operation::RunSummary)
+                || matches!(q.operation, Operation::Activity { .. })
+                    && self.activity_holder.is_some())
             || q.scope.iter().any(|s| !self.sources.contains(s))
             || q.budgets.output_bytes as usize > MAX_OUTPUT_BYTES
         {
@@ -63,6 +91,23 @@ impl QueryPolicy {
             || (matches!(q.operation, Operation::RunSummary) && q.filter.run.is_none())
         {
             return Err(Error::InvalidRequest);
+        }
+        if let Operation::Activity { bucket_ns } = q.operation {
+            let (Some(start), Some(end)) = (q.filter.start_ns, q.filter.end_ns) else {
+                return Err(Error::InvalidRequest);
+            };
+            if q.filter.run.is_some()
+                || q.filter.resource.is_some()
+                || bucket_ns < 1_000_000_000
+                || end
+                    .checked_sub(start)
+                    .is_none_or(|span| span == 0 || span > 86_400_000_000_000)
+                || (end - 1) / bucket_ns - start / bucket_ns + 1 > 1024
+                || (!q.snapshot.is_empty() && q.snapshot.len() != q.scope.len())
+                || (q.cursor.is_some() && q.snapshot.len() != q.scope.len())
+            {
+                return Err(Error::InvalidRequest);
+            }
         }
         Ok(q)
     }
@@ -116,6 +161,26 @@ impl QueryPolicy {
         {
             return Err(Error::InvalidResponse);
         }
+        if let Operation::Activity { bucket_ns } = q.operation {
+            let start = q.filter.start_ns.ok_or(Error::InvalidResponse)?;
+            let end = q.filter.end_ns.ok_or(Error::InvalidResponse)?;
+            let low = start / bucket_ns;
+            let high = (end - 1) / bucket_ns;
+            let mut previous = None;
+            for row in &response.rows {
+                let bucket: ActivityBucket =
+                    serde_json::from_value(row.clone()).map_err(|_| Error::InvalidResponse)?;
+                let value = bucket.bucket_start_ns;
+                if value % bucket_ns != 0
+                    || value / bucket_ns < low
+                    || value / bucket_ns > high
+                    || previous.is_some_and(|old| value <= old)
+                {
+                    return Err(Error::InvalidResponse);
+                }
+                previous = Some(value);
+            }
+        }
         let bytes = serde_json::to_vec(&response).map_err(|_| Error::InvalidResponse)?;
         if bytes.len() > MAX_OUTPUT_BYTES || bytes.len() > q.budgets.output_bytes as usize {
             return Err(Error::InvalidResponse);
@@ -136,6 +201,79 @@ mod tests {
     fn response() -> QueryResponse {
         serde_json::from_slice(include_bytes!("../../fixtures/first.json")).unwrap()
     }
+    fn activity_request() -> QueryRequest {
+        let mut q: QueryRequest = serde_json::from_slice(&request()).unwrap();
+        q.operation = Operation::Activity {
+            bucket_ns: 1_000_000_000,
+        };
+        q.filter.start_ns = Some(1_000_000_000);
+        q.filter.end_ns = Some(3_000_000_000);
+        q
+    }
+    fn activity_policy() -> QueryPolicy {
+        QueryPolicy::for_activity("auth-1".into(), vec!["alpha".into()], "holder-1".into()).unwrap()
+    }
+    fn allowed(p: &QueryPolicy, q: &QueryRequest) -> Result<QueryRequest, Error> {
+        p.authorize(&serde_json::to_vec(q).unwrap())
+    }
+    #[test]
+    fn activity_requires_explicit_holder_and_bounded_fixed_scope() {
+        let q = activity_request();
+        assert_eq!(allowed(&policy(), &q), Err(Error::Forbidden));
+        assert!(
+            QueryPolicy::for_activity("auth-1".into(), vec!["alpha".into()], "".into()).is_err()
+        );
+        let p = activity_policy();
+        assert!(allowed(&p, &q).is_ok());
+        let mut v = q.clone();
+        v.authority = Some("other".into());
+        assert_eq!(allowed(&p, &v), Err(Error::Forbidden));
+        v = q.clone();
+        v.scope = vec!["other".into()];
+        assert_eq!(allowed(&p, &v), Err(Error::Forbidden));
+        v = q.clone();
+        v.filter.end_ns = None;
+        assert_eq!(allowed(&p, &v), Err(Error::InvalidRequest));
+        v = q.clone();
+        v.filter.end_ns = Some(1_000_000_000 + 86_400_000_000_001);
+        assert_eq!(allowed(&p, &v), Err(Error::InvalidRequest));
+        v = q.clone();
+        v.operation = Operation::Activity {
+            bucket_ns: 999_999_999,
+        };
+        assert_eq!(allowed(&p, &v), Err(Error::InvalidRequest));
+        v = q.clone();
+        v.filter.start_ns = Some(1);
+        v.filter.end_ns = Some(1_024_000_000_001);
+        assert_eq!(allowed(&p, &v), Err(Error::InvalidRequest));
+        v = q.clone();
+        v.cursor = Some("opaque".into());
+        assert_eq!(allowed(&p, &v), Err(Error::InvalidRequest));
+        v.snapshot.insert("alpha".into(), 3);
+        assert!(allowed(&p, &v).is_ok());
+    }
+    #[test]
+    fn activity_response_checks_typed_aligned_order_and_fixed_snapshot() {
+        let p = activity_policy();
+        let mut q = activity_request();
+        let mut r = response();
+        r.rows = vec![
+            serde_json::json!({"bucket_start_ns":"1000000000","count":"1","errors":"0","cancelled":"0","duration_count":"1","min_ns":"5","max_ns":"5","sum_ns":"5","mean_ns":{"numerator":"5","denominator":"1"}}),
+        ];
+        assert!(p.validate_response(&q, r.clone()).is_ok());
+        let mut bad = r.clone();
+        bad.rows[0]["bucket_start_ns"] = "1000000001".into();
+        assert_eq!(p.validate_response(&q, bad), Err(Error::InvalidResponse));
+        let mut bad = r.clone();
+        bad.rows.push(bad.rows[0].clone());
+        assert_eq!(p.validate_response(&q, bad), Err(Error::InvalidResponse));
+        let mut bad = r.clone();
+        bad.rows[0]["count"] = "not-a-number".into();
+        assert_eq!(p.validate_response(&q, bad), Err(Error::InvalidResponse));
+        q.snapshot.insert("alpha".into(), 4);
+        assert_eq!(p.validate_response(&q, r), Err(Error::InvalidResponse));
+    }
+
     #[test]
     fn rejects_outside_scope_authority_and_size() {
         let p = policy();

@@ -247,9 +247,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("external origin required")?
         .into_string()
         .map_err(|_| "invalid origin")?;
-    let sources = args
+    let mut tail = args
         .map(|s| s.into_string().map_err(|_| "invalid source"))
         .collect::<Result<Vec<_>, _>>()?;
+    let activity_holder = if tail
+        .first()
+        .is_some_and(|s| s.starts_with("--activity-holder="))
+    {
+        let holder = tail.remove(0)["--activity-holder=".len()..].to_owned();
+        if tail.first().map(String::as_str) != Some("--activity-isolated-sources") {
+            return Err("activity requires operator attestation of isolated sources".into());
+        }
+        tail.remove(0);
+        Some(holder)
+    } else {
+        None
+    };
+    if tail.iter().any(|s| s.starts_with("--activity-")) {
+        return Err("invalid activity provisioning".into());
+    }
+    let sources = tail;
     if host.is_empty() || host.contains(['\r', '\n', '/']) || origin != format!("https://{host}") {
         return Err("origin must be HTTPS and match host".into());
     }
@@ -257,7 +274,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !addr.ip().is_loopback() {
         return Err("backend must be loopback".into());
     }
-    let policy = QueryPolicy::new(authority, sources).map_err(|_| "invalid policy")?;
+    let policy = match activity_holder {
+        Some(holder) => QueryPolicy::for_activity(authority, sources, holder),
+        None => QueryPolicy::new(authority, sources),
+    }
+    .map_err(|_| "invalid policy")?;
     let client = FabricQueryClient::with_bin(None, endpoint, credential);
     serve(
         socket,
@@ -447,6 +468,93 @@ mod tests {
         assert_eq!(details["rows"][0]["run"], list["rows"][0]["run"]);
         task.abort();
         let _ = task.await;
+
+        let raw2 = raw
+            .replace("\"sequence\":1", "\"sequence\":2")
+            .replace("\"timestamp_ns\":1", "\"timestamp_ns\":1000000001");
+        assert!(matches!(
+            call(
+                "synthetic-node-secret",
+                CanonicalRequest::Ingest {
+                    origin: "alpha".into(),
+                    records: vec![ForwardRecord {
+                        source_id: 2,
+                        raw: raw2
+                    }]
+                }
+            ),
+            CanonicalResponse::Committed { through: 2, .. }
+        ));
+        let activity_socket = root.path().join("activity.sock");
+        let activity_task = start(
+            activity_socket.clone(),
+            Arc::new(Config {
+                policy: QueryPolicy::for_activity(
+                    authority.clone(),
+                    vec!["alpha".into()],
+                    "holder-1".into(),
+                )
+                .unwrap(),
+                client: FabricQueryClient::with_bin(
+                    None,
+                    endpoint.clone(),
+                    root.path().join("reader"),
+                ),
+                origin: "https://example.test".into(),
+                host: "example.test".into(),
+                expires: Instant::now() + Duration::from_secs(20),
+            }),
+        )
+        .await;
+        let mut activity = q.clone();
+        activity["operation"] =
+            serde_json::json!({"operation":"activity", "bucket_ns":"1000000000"});
+        activity["filter"]["start_ns"] = "0".into();
+        activity["filter"]["end_ns"] = "2000000000".into();
+        activity["budgets"]["rows"] = 1.into();
+        let (status, body) =
+            request(&activity_socket, Some("https://example.test"), &activity).await;
+        assert_eq!(status, 200, "{body}");
+        let first: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(first["rows"][0]["bucket_start_ns"], "0");
+        assert!(first["next_cursor"].is_string());
+        activity["snapshot"] = first["coverage"]["snapshot"].clone();
+        activity["cursor"] = first["next_cursor"].clone();
+        let mut changed = activity.clone();
+        changed["operation"]["bucket_ns"] = "2000000000".into();
+        assert_ne!(
+            request(&activity_socket, Some("https://example.test"), &changed)
+                .await
+                .0,
+            200
+        );
+        changed = activity.clone();
+        changed["filter"]["end_ns"] = "3000000000".into();
+        assert_ne!(
+            request(&activity_socket, Some("https://example.test"), &changed)
+                .await
+                .0,
+            200
+        );
+        changed = activity.clone();
+        changed["snapshot"]["alpha"] = "1".into();
+        assert_ne!(
+            request(&activity_socket, Some("https://example.test"), &changed)
+                .await
+                .0,
+            200
+        );
+        let (status, body) =
+            request(&activity_socket, Some("https://example.test"), &activity).await;
+        assert_eq!(status, 200, "{body}");
+        let second: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(second["rows"][0]["bucket_start_ns"], "1000000000");
+        assert_eq!(
+            second["coverage"]["snapshot"],
+            first["coverage"]["snapshot"]
+        );
+        activity_task.abort();
+        let _ = activity_task.await;
 
         let bad_socket = root.path().join("bad.sock");
         let bad_task = start(
