@@ -81,3 +81,30 @@ jobs:
           test -n "$chrome_version" && test "$chrome_version" = "$driver_version"
           printf 'runner=%s chrome=%s driver=%s node=%s\n' "$ImageVersion" "$chrome_version" "$driver_version" "$(node --version)"
           node frontend/fixtures/browser-smoke.cjs "$RUNNER_TEMP/ui-dist"
+
+      - name: Install Node for the Evidence desk
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26.13.1'
+          package-manager-cache: false
+      - name: Build and exercise the web and desktop rendering profiles
+        shell: bash
+        run: |
+          set -euo pipefail
+          export TMPDIR="$RUNNER_TEMP" UI_PROFILE="$RUNNER_TEMP/evidence-desk-profile"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/evidence-desk-cargo"
+          export CARGO_BUILD_TARGET_DIR="$CARGO_TARGET_DIR"
+          export CHROME="$(command -v google-chrome)" CHROMEDRIVER="$(command -v chromedriver)"
+          frontend/evidence-desk/build-wasm.sh
+          cd frontend/evidence-desk
+          npm ci
+          npm run check
+          npm run build
+          npm run build:desktop
+          npm test
+          node test/browser-smoke.cjs "$PWD/dist"
+          cd ../..
+          node frontend/pwa/worker-test.cjs
+          node frontend/pwa/vite-package-test.cjs
+          node frontend/pwa/assemble.cjs "$PWD/frontend/evidence-desk/dist" "$RUNNER_TEMP/evidence-desk-pwa"
+          node frontend/pwa/verify-package.cjs "$RUNNER_TEMP/evidence-desk-pwa" "$PWD/frontend/evidence-desk/dist"
