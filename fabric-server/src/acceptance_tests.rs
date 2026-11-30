@@ -2195,42 +2195,61 @@ fn alert_inbox_real_serve_config_and_cli_process() {
     let empty_db = empty.join("alert.sqlite");
     fs::write(&empty_db, []).unwrap();
     fs::set_permissions(&empty_db, fs::Permissions::from_mode(0o600)).unwrap();
-    let vacant = TcpListener::bind("127.0.0.1:0").unwrap();
-    let refused_address = vacant.local_addr().unwrap().to_string();
-    drop(vacant);
-    let empty_common = common.replace(
-        &format!(
-            "listen = {}",
-            serde_json::to_string(&config.listen).unwrap()
-        ),
-        &format!(
-            "listen = {}",
-            serde_json::to_string(&refused_address).unwrap()
-        ),
-    );
-    fs::write(
-        &config_path,
-        format!(
-            "{empty_common}{}",
-            inbox(&empty, "alice", &alert_credential)
-        ),
+    // A pre-cutover receipt-only profile must also be checked before migration.
+    let legacy_db = journal_path.join("alert.sqlite");
+    let db = rusqlite::Connection::open(&legacy_db).unwrap();
+    db.execute_batch(
+        "DROP TABLE alert_intent_work; DROP TABLE alert_work_meta; PRAGMA user_version=0;",
     )
     .unwrap();
-    let mut refused = launch(&config_path, Stdio::piped());
-    assert!(!wait_exit(&mut refused.0, Duration::from_secs(10)).success());
-    let mut stderr = String::new();
-    refused
-        .0
-        .stderr
-        .take()
-        .unwrap()
-        .take(512)
-        .read_to_string(&mut stderr)
-        .unwrap();
-    assert_eq!(stderr.trim(), "alert journal unavailable");
-    assert_eq!(fs::metadata(&empty_db).unwrap().len(), 0);
-    assert!(
-        TcpListener::bind(&refused_address).is_ok(),
-        "invalid profile must not leave listener"
+    assert_eq!(
+        db.execute(
+            "UPDATE alert_events SET receipt=?1 WHERE expected=0",
+            [b"incomplete".as_slice()]
+        )
+        .unwrap(),
+        1
     );
+    drop(db);
+    for path in [&empty, &journal_path] {
+        let before = fs::read(path.join("alert.sqlite")).unwrap();
+        let vacant = TcpListener::bind("127.0.0.1:0").unwrap();
+        let refused_address = vacant.local_addr().unwrap().to_string();
+        drop(vacant);
+        let refused_common = common.replace(
+            &format!(
+                "listen = {}",
+                serde_json::to_string(&config.listen).unwrap()
+            ),
+            &format!(
+                "listen = {}",
+                serde_json::to_string(&refused_address).unwrap()
+            ),
+        );
+        fs::write(
+            &config_path,
+            format!(
+                "{refused_common}{}",
+                inbox(path, "alice", &alert_credential)
+            ),
+        )
+        .unwrap();
+        let mut refused = launch(&config_path, Stdio::piped());
+        assert!(!wait_exit(&mut refused.0, Duration::from_secs(10)).success());
+        let mut stderr = String::new();
+        refused
+            .0
+            .stderr
+            .take()
+            .unwrap()
+            .take(512)
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert_eq!(stderr.trim(), "alert journal unavailable");
+        assert_eq!(fs::read(path.join("alert.sqlite")).unwrap(), before);
+        assert!(
+            TcpListener::bind(&refused_address).is_ok(),
+            "invalid profile must not leave listener"
+        );
+    }
 }
