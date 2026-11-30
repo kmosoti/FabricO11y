@@ -281,9 +281,15 @@ pub struct Server {
     projection_error: Arc<Mutex<Option<String>>>,
     reads: Arc<ReadState>,
 }
+enum ServerProfile {
+    Default,
+    AlertInbox(alert_inbox::AlertInboxConfig),
+    #[cfg(test)]
+    Issuer(issuer_config::IssuerProvision),
+}
 impl Server {
     pub fn open(config: Config) -> Result<Self, String> {
-        Self::open_inner(config, None, None)
+        Self::open_inner(config, ServerProfile::Default)
     }
     // Activate only inside the qualification harness until reservations are measured.
     #[cfg(test)]
@@ -291,13 +297,15 @@ impl Server {
         config: Config,
         issuer: issuer_config::IssuerProvision,
     ) -> Result<Self, String> {
-        Self::open_inner(config, None, Some(issuer))
+        Self::open_inner(config, ServerProfile::Issuer(issuer))
     }
-    fn open_inner(
-        config: Config,
-        inbox: Option<alert_inbox::AlertInboxConfig>,
-        issuer: Option<issuer_config::IssuerProvision>,
-    ) -> Result<Self, String> {
+    fn open_inner(config: Config, profile: ServerProfile) -> Result<Self, String> {
+        let (inbox, issuer): (_, Option<issuer_config::IssuerProvision>) = match profile {
+            ServerProfile::Default => (None, None),
+            ServerProfile::AlertInbox(inbox) => (Some(inbox), None),
+            #[cfg(test)]
+            ServerProfile::Issuer(issuer) => (None, Some(issuer)),
+        };
         if issuer.is_some() && config.engine_endpoint.is_some() {
             return Err("issuer profile requires native receiver".into());
         }
@@ -601,7 +609,7 @@ impl Server {
         config: Config,
         inbox: alert_inbox::AlertInboxConfig,
     ) -> Result<Self, String> {
-        Self::open_inner(config, Some(inbox), None)
+        Self::open_inner(config, ServerProfile::AlertInbox(inbox))
     }
     fn configure_alert_inbox(
         auth: &mut Auth,
