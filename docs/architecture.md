@@ -187,9 +187,10 @@ available capacity falls below the observed commit floor. Exact receipt
 recovery and readback remain available after reserve loss when SQLite remains
 readable. Reopening an existing projection syncs its validated manifest and
 directory entry using the manifest's existing allocated file. New issuance
-requires the original reserve identity. Production
-startup remains issuer-disabled while pressure, rollback and recovery bounds
-are qualified.
+requires the original reserve identity. A reported SQLite rollback failure
+fences the canonical owner connection until restart. Production startup remains
+issuer-disabled while pressure, physical rollback and recovery bounds are
+qualified.
 
 The independent `fabric-colloquium` crate projects bounded contribution and
 proposal state without I/O or runtime dependencies. Its distinct actor,

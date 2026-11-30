@@ -26,6 +26,7 @@ parking_lot.workspace = true
 tokio = { version = "1", default-features = false, features = ["rt", "macros", "signal"] }
 
 [dev-dependencies]
+rusqlite = { workspace = true, features = ["hooks"] }
 tempfile = "3"
 rustix = { version = "1", features = ["net"] }
 

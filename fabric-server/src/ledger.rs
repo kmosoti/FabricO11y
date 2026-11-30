@@ -42,6 +42,7 @@ pub struct Ledger {
     pub authority: String,
     owner_dir: OwnedFd,
     issuer_storage_provisioned: bool,
+    issuer_rollback_failed: bool,
     _lock: ExclusiveLock,
 }
 fn err(e: impl std::fmt::Display) -> String {
@@ -405,6 +406,7 @@ CREATE INDEX IF NOT EXISTS pending_records ON records(id) WHERE published=0;").m
             authority,
             owner_dir,
             issuer_storage_provisioned,
+            issuer_rollback_failed: false,
             _lock: lock,
         };
         if let Some(engine) = &ledger.engine {
@@ -478,6 +480,7 @@ CREATE INDEX IF NOT EXISTS pending_records ON records(id) WHERE published=0;").m
         self.engine.clone()
     }
     pub fn frontiers(&self) -> Result<BTreeMap<String, u64>, String> {
+        self.require_canonical_connection()?;
         self.conn
             .prepare("SELECT origin,through FROM origins ORDER BY origin")
             .map_err(err)?
@@ -528,6 +531,7 @@ CREATE INDEX IF NOT EXISTS pending_records ON records(id) WHERE published=0;").m
         &mut self,
         grants: &[crate::DecisionWriterGrant],
     ) -> Result<(), String> {
+        self.require_canonical_connection()?;
         let tx = self.conn.transaction().map_err(err)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS plan_schema(version INTEGER NOT NULL CHECK(version=1));
             CREATE TABLE IF NOT EXISTS plan_scope(scope TEXT PRIMARY KEY, owner TEXT NOT NULL, origin TEXT NOT NULL, producer TEXT NOT NULL, head INTEGER);
@@ -603,6 +607,7 @@ CREATE INDEX IF NOT EXISTS pending_records ON records(id) WHERE published=0;").m
         binding: &crate::handshake::WriterBinding,
         scope: &str,
     ) -> Result<(i64, i64), String> {
+        self.require_canonical_connection()?;
         Self::checked_cursor_identity(&self.conn, &self.authority, binding, scope)
     }
     pub(crate) fn revoke_plan_cursors(
@@ -610,6 +615,7 @@ CREATE INDEX IF NOT EXISTS pending_records ON records(id) WHERE published=0;").m
         binding: &crate::handshake::WriterBinding,
         scope: &str,
     ) -> Result<(), String> {
+        self.require_canonical_connection()?;
         let authority = self.authority.clone();
         let tx = self
             .conn
@@ -628,6 +634,7 @@ CREATE INDEX IF NOT EXISTS pending_records ON records(id) WHERE published=0;").m
         request: &fabric::canonical::PlanPageRequest,
     ) -> Result<Result<fabric::canonical::PlanPage, fabric::canonical::PlanCursorFailure>, String>
     {
+        self.require_canonical_connection()?;
         use fabric::canonical::{PlanCursorFailure as Failure, PlanDecision, PlanPage};
         let authority = self.authority.clone();
         let writer = binding.writer.as_str();
@@ -780,6 +787,7 @@ CREATE INDEX IF NOT EXISTS pending_records ON records(id) WHERE published=0;").m
         binding: &crate::handshake::WriterBinding,
         body: &str,
     ) -> Result<String, String> {
+        self.require_canonical_connection()?;
         use fabric::{
             canonical::{self, AcceptPlan, PlanDecision, PlanProposal},
             observation::{Data, StoredObservation},
@@ -969,7 +977,19 @@ CREATE INDEX IF NOT EXISTS pending_records ON records(id) WHERE published=0;").m
         Ok(result)
     }
 
+    pub(crate) fn require_canonical_connection(&self) -> Result<(), String> {
+        if self.issuer_rollback_failed
+            || (self.issuer_storage_provisioned && !self.conn.is_autocommit())
+        {
+            return Err(
+                "canonical storage requires restart after issuer transaction failure".into(),
+            );
+        }
+        Ok(())
+    }
+
     pub fn ingest(&mut self, origin: &str, records: &[ForwardRecord]) -> Result<u64, String> {
+        self.require_canonical_connection()?;
         if origin.is_empty()
             || origin.len() > 128
             || records.is_empty()
@@ -1016,7 +1036,7 @@ CREATE INDEX IF NOT EXISTS pending_records ON records(id) WHERE published=0;").m
                     .collect::<Vec<_>>()
                     .join(",");
                 let remaining_bytes = MAX_BATCH_BYTES.saturating_sub(loaded_bytes);
-                let rows = self.access().rows(
+                let rows = self.access()?.rows(
                     &format!("SELECT {COLUMNS} FROM records WHERE published=1 AND origin=?1 AND source_id IN ({ids}) ORDER BY id"),
                     [origin],
                     remaining_bytes,
@@ -1251,11 +1271,12 @@ CREATE INDEX IF NOT EXISTS pending_records ON records(id) WHERE published=0;").m
         })
     }
 
-    fn access(&self) -> Access<'_> {
-        Access {
+    fn access(&self) -> Result<Access<'_>, String> {
+        self.require_canonical_connection()?;
+        Ok(Access {
             conn: &self.conn,
             engine: self.engine.as_ref(),
-        }
+        })
     }
     pub(crate) fn reader(&self) -> Result<Reader, String> {
         let conn = Connection::open_with_flags(
@@ -1275,6 +1296,7 @@ CREATE INDEX IF NOT EXISTS pending_records ON records(id) WHERE published=0;").m
         })
     }
     pub fn count(&self) -> Result<u64, String> {
+        self.require_canonical_connection()?;
         self.conn
             .query_row("SELECT count(*) FROM records WHERE published=1", [], |r| {
                 r.get(0)
@@ -1288,7 +1310,7 @@ CREATE INDEX IF NOT EXISTS pending_records ON records(id) WHERE published=0;").m
         limit: usize,
         byte_limit: usize,
     ) -> Result<Vec<CanonicalRow>, String> {
-        self.access().replay(after, limit, byte_limit)
+        self.access()?.replay(after, limit, byte_limit)
     }
     pub fn read(
         &self,
@@ -1297,17 +1319,17 @@ CREATE INDEX IF NOT EXISTS pending_records ON records(id) WHERE published=0;").m
         through: u64,
         limit: usize,
     ) -> Result<Vec<CanonicalRow>, String> {
-        self.access().read(origin, after, through, limit)
+        self.access()?.read(origin, after, through, limit)
     }
     pub fn lookup(
         &self,
         origin: &str,
         identity: &Identity,
     ) -> Result<Option<CanonicalRow>, String> {
-        self.access().lookup(origin, identity)
+        self.access()?.lookup(origin, identity)
     }
     pub fn evidence(&self, id: u64) -> Result<Option<CanonicalRow>, String> {
-        self.access().evidence(id)
+        self.access()?.evidence(id)
     }
 }
 
