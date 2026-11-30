@@ -105,6 +105,7 @@ impl QueryPolicy {
                 || (end - 1) / bucket_ns - start / bucket_ns + 1 > 1024
                 || (!q.snapshot.is_empty() && q.snapshot.len() != q.scope.len())
                 || (q.cursor.is_some() && q.snapshot.len() != q.scope.len())
+                || q.cursor.as_ref().is_some_and(String::is_empty)
             {
                 return Err(Error::InvalidRequest);
             }
@@ -162,6 +163,13 @@ impl QueryPolicy {
             return Err(Error::InvalidResponse);
         }
         if let Operation::Activity { bucket_ns } = q.operation {
+            if response
+                .next_cursor
+                .as_ref()
+                .is_some_and(|cursor| cursor.is_empty() || cursor.len() > MAX_INPUT_BYTES)
+            {
+                return Err(Error::InvalidResponse);
+            }
             let start = q.filter.start_ns.ok_or(Error::InvalidResponse)?;
             let end = q.filter.end_ns.ok_or(Error::InvalidResponse)?;
             let low = start / bucket_ns;
@@ -170,6 +178,9 @@ impl QueryPolicy {
             for row in &response.rows {
                 let bucket: ActivityBucket =
                     serde_json::from_value(row.clone()).map_err(|_| Error::InvalidResponse)?;
+                if serde_json::to_value(&bucket).map_err(|_| Error::InvalidResponse)? != *row {
+                    return Err(Error::InvalidResponse);
+                }
                 let value = bucket.bucket_start_ns;
                 if value % bucket_ns != 0
                     || value / bucket_ns < low
@@ -269,6 +280,27 @@ mod tests {
         assert_eq!(p.validate_response(&q, bad), Err(Error::InvalidResponse));
         let mut bad = r.clone();
         bad.rows[0]["count"] = "not-a-number".into();
+        assert_eq!(p.validate_response(&q, bad), Err(Error::InvalidResponse));
+        let mut bad = r.clone();
+        bad.rows[0]["raw"] = serde_json::json!({"secret":"not-an-aggregate"});
+        assert_eq!(p.validate_response(&q, bad), Err(Error::InvalidResponse));
+        let mut bad = r.clone();
+        bad.rows[0]["mean_ns"]["extra"] = serde_json::json!({"identity":"not-an-aggregate"});
+        assert_eq!(p.validate_response(&q, bad), Err(Error::InvalidResponse));
+        let mut bad = r.clone();
+        bad.next_cursor = Some(String::new());
+        assert_eq!(p.validate_response(&q, bad), Err(Error::InvalidResponse));
+        let mut bad = r.clone();
+        bad.next_cursor = Some("x".repeat(MAX_INPUT_BYTES + 1));
+        assert_eq!(p.validate_response(&q, bad), Err(Error::InvalidResponse));
+        let mut bad = r.clone();
+        bad.coverage
+            .projection
+            .frontiers
+            .insert("outside".into(), 1);
+        assert_eq!(p.validate_response(&q, bad), Err(Error::InvalidResponse));
+        let mut bad = r.clone();
+        bad.coverage.canonical_frontier.insert("outside".into(), 1);
         assert_eq!(p.validate_response(&q, bad), Err(Error::InvalidResponse));
         q.snapshot.insert("alpha".into(), 4);
         assert_eq!(p.validate_response(&q, r), Err(Error::InvalidResponse));
