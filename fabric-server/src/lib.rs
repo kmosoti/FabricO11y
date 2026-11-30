@@ -405,6 +405,11 @@ impl Server {
                     .checked_add(scope.max_bytes)
                     .ok_or("issuer quota overflow")?;
                 for principal in &scope.principals {
+                    if 1 + nodes.len() + writers.len() + issuer_secrets.len()
+                        >= canonical::MAX_SERVER_PROOFS
+                    {
+                        return Err("server credential proof limit exceeded".into());
+                    }
                     if !valid(&principal.name) || !principal_names.insert(principal.name.clone()) {
                         return Err("invalid issuer principal".into());
                     }
