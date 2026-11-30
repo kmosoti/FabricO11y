@@ -1,5 +1,8 @@
 # D-0312 · Workflow-first frontend design direction
 
+The later [Evidence desk decision](D-0306-evidence-desk.md) resolves the
+composition choice. The original alternatives and task criteria follow.
+
 Date 2026-11-27. Status proposed. This record captures an initial design
 hypothesis for issue [#312](https://github.com/kmosoti/FabricO11y/issues/312).
 Human review and browser qualification remain open. The stable interaction

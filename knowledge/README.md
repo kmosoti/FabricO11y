@@ -77,7 +77,8 @@ TOML-native records without changing that cohort or its count.
 | [D-0193 · Research corpus revision identity](decisions/D-0193-corpus-revisions.md) | `agent` | `false` | Transport-free immutable revision and claim boundaries |
 | [D-0192 · Headless defaults and an optional frontend](decisions/D-0192-optional-frontend.md) | `agent` | `false` | Supersedes D-0002's product-wide UI prohibition and retains the D-0190 client boundary |
 | [D-0305 · Private browser query gateway](decisions/D-0305-private-browser-gateway.md) | `agent` | `false` | Same-user socket and separately authenticated holder boundary |
-| [D-0312 · Workflow-first frontend design direction](decisions/D-0312-frontend-design-direction.md) | `agent` | `false` | Proposed ledger direction and shared desktop/mobile evaluation tasks |
+| [D-0312 · Workflow-first frontend design direction](decisions/D-0312-frontend-design-direction.md) | `agent` | `false` | Alternative compositions and shared desktop/mobile evaluation tasks |
+| [D-0306 · Shared Evidence desk renderer](decisions/D-0306-evidence-desk.md) | `agent` | `false` | SolidJS and Tailwind views over the shared Rust reducer for web, PWA and Tauri |
 | [D-0236 · Bounded run and attempt manifests](decisions/D-0236-bounded-run-attempt-manifests.md) | `agent` | `false` | Versioned Sans-I/O shared run and attempt context, typed digest roles, explicit disclosure and clock provenance, and pre-decode byte bounds |
 | [D-0263 · Bounded worker event replay archive](decisions/D-0263-bounded-worker-event-archive.md) | `agent` | `false` | Finite ordered worker-attempt archive with independently checked physical digest and scope, exact replay limits, and no custody claim |
 | [D-0250 · Bound lineage and attribute process identity](decisions/D-0250-lineage-attribution.md) | `agent` | `false` | Independent bounded lineage directions and process identity attribution |

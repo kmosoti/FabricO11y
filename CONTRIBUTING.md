@@ -143,7 +143,10 @@ that invoked them. A lint result does not establish advisory or license policy.
 ### Optional frontend changes
 
 Follow [D-0192](knowledge/decisions/D-0192-optional-frontend.md) for the
-separately locked optional frontend workspace and package profiles. Keep root
+headless dependency boundary and [D-0306](knowledge/decisions/D-0306-evidence-desk.md)
+for the shared renderer and platform adapters. Pin the optional frontend's
+direct dependencies and commit its package lock. Check TypeScript types and
+build the static assets separately. Keep root
 `--workspace` checks and default packages headless. A frontend candidate must
 record its exact source, Rust pin, locks, features and targets, inspect both
 headless and frontend dependency closures, and run the same real shared-reducer

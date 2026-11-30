@@ -1,6 +1,6 @@
 # FabricO11y Development Rules
 
-Read [README.md](README.md), [docs/architecture.md](docs/architecture.md), [docs/direction.md](docs/direction.md), and [knowledge/README.md](knowledge/README.md). Use Rust 1.100.0 (Edition 2024) for all product code and repository utilities under `xtask`, CI bootstrap scripts under `.github`, and agent configuration under `.codex`. Prefer pure-Rust crates without unnecessary C toolchain dependencies or external DB sidecars.
+Read [README.md](README.md), [docs/architecture.md](docs/architecture.md), [docs/direction.md](docs/direction.md), and [knowledge/README.md](knowledge/README.md). Use Rust 1.100.0 (Edition 2024) for native product code, the shared frontend reducer, repository utilities under `xtask`, CI bootstrap scripts under `.github`, and agent configuration under `.codex`. Use strict TypeScript, SolidJS and Tailwind CSS for optional frontend views and platform adapters. Prefer pure-Rust crates without unnecessary C toolchain dependencies or external DB sidecars.
 
 ## Branches, Jujutsu Stacks, and Review Gates
 

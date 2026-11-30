@@ -378,12 +378,22 @@ denial, the gateway discards a valid bounded request body within the existing
 connection deadline and returns 403 without invoking that client. A responsive
 layout is present. Mobile behavior remains unqualified.
 
+M1 targets a shared SolidJS and Tailwind CSS Evidence desk for web, PWA and
+Tauri desktop. TypeScript views consume the Rust reducer through Wasm. The
+browser uses the existing gateway. The desktop adapter invokes a scoped Rust
+command with credentials held on the native side. The following diagram shows
+the intended packaging and authority boundaries. The current browser preflight
+continues to exercise the Leptos renderer during migration.
+
 ```mermaid
 flowchart LR
     SETUP["Opt-in PWA setup"] -->|"explicit browser registration"| CACHE["Verified public assets"]
-    CACHE --> DOM["Optional browser renderer"]
-    DOM --> CORE["Typed run reducer and pinned snapshot"]
-    DOM -->|"same-origin HTTPS"| PROXY["Owner-managed proxy and authenticated holder"]
+    CACHE --> DOM["Evidence desk · shared static views"]
+    DESKTOP["Opt-in Tauri package"] --> DOM
+    DOM --> CORE["Wasm · typed Rust reducer and pinned snapshot"]
+    DOM -->|"desktop adapter"| IPC["Tauri · scoped native query"]
+    IPC -->|"authenticated loopback"| CANONICAL
+    DOM -->|"browser adapter · same-origin HTTPS"| PROXY["Owner-managed proxy and authenticated holder"]
     PROXY -->|"private Unix socket; same UID"| GATEWAY["Scoped read gateway"]
     GATEWAY -->|"authenticated loopback"| CANONICAL["Canonical query service"]
 ```

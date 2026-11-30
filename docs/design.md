@@ -12,8 +12,9 @@ or command entry through chronological results, record inspection, lineage,
 evidence and explicit comparison. A return action restores the prior query,
 filters, selection and reading position.
 
-On a wide display, keep the chronology as the main reading surface and place a
-stable inspector beside the selected record. Show parent and child relations as
+The Evidence desk presents chronological results, the selected record, and its
+evidence side by side on a wide display. Keep the selected
+record visible while inspecting a reference. Show parent and child relations as
 a path attached to that record. Keep comparison as an explicit mode with two
 named inputs and visible scope.
 
@@ -62,7 +63,7 @@ high contrast and non-color state cues in the component contract. Long IDs,
 prose and numerical evidence need readable wrapping and explicit density
 controls. Native browser layout remains responsible for responsive flow.
 
-This contract leaves palette, typography, token values, renderer selection and
+This contract leaves palette, typography, token values and
 WCAG conformance open for human review and rendered qualification. The optional
 frontend boundary and its dependency requirements are described in the
 [architecture](architecture.md#optional-frontend-boundary).
