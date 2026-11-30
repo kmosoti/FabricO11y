@@ -260,6 +260,23 @@ fn manifest_corruption_and_unpublished_files_are_not_skipped() {
 }
 
 #[test]
+fn reopen_refuses_a_missing_referenced_segment() {
+    let (d, p) = loaded();
+    drop(p);
+    let segment = std::fs::read_dir(d.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "parquet"))
+        .expect("published segment");
+    std::fs::remove_file(segment).unwrap();
+
+    match Projection::open(d.path(), 32 * 1024 * 1024) {
+        Ok(_) => panic!("opened projection with missing segment"),
+        Err(error) => assert_eq!(error, "projection segment missing; rebuild required"),
+    }
+}
+
+#[test]
 fn coverage_scope_and_exact_output_budget() {
     let (_d, p) = loaded();
     let mut r = request(Operation::Evidence);

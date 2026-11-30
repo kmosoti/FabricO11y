@@ -185,7 +185,9 @@ The qualification profile verifies a physically allocated sidecar before new
 issuance. A staged native raw transaction can spend the reserve if ordinary
 available capacity falls below the observed commit floor. Exact receipt
 recovery and readback remain available after reserve loss when SQLite remains
-readable. New issuance requires the original reserve identity. Production
+readable. Reopening an existing projection syncs its validated manifest and
+directory entry using the manifest's existing allocated file. New issuance
+requires the original reserve identity. Production
 startup remains issuer-disabled while pressure, rollback and recovery bounds
 are qualified.
 

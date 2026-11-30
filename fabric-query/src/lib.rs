@@ -162,7 +162,7 @@ impl Projection {
             .map_err(|e| format!("projection already open: {e}"))?;
         let lock = ExclusiveLock(lock);
         let manifest_path = dir.join(MANIFEST);
-        let manifest = if let Some(metadata) = regular_metadata(&manifest_path)? {
+        let (manifest, persisted) = if let Some(metadata) = regular_metadata(&manifest_path)? {
             if metadata.len() > MAX_MANIFEST_BYTES as u64
                 || metadata
                     .len()
@@ -171,7 +171,7 @@ impl Projection {
             {
                 return Err("projection manifest byte limit or quota exceeded".into());
             }
-            let bytes = read_manifest(&manifest_path, metadata.len() as usize)?;
+            let (file, bytes) = read_manifest(&manifest_path, metadata.len() as usize)?;
             observation::check_json_depth(&bytes, MAX_MANIFEST_BYTES, MAX_MANIFEST_DEPTH)?;
             let envelope: Envelope = serde_json::from_slice(&bytes).map_err(err)?;
             if manifest_digest(&envelope.manifest, MAX_MANIFEST_BYTES)? != envelope.digest
@@ -203,21 +203,22 @@ impl Projection {
                     return Err("projection segment corrupt; rebuild required".into());
                 }
             }
-            envelope.manifest
+            (envelope.manifest, Some(file))
         } else {
             let mut key = vec![0; 32];
             File::open("/dev/urandom")
                 .map_err(err)?
                 .read_exact(&mut key)
                 .map_err(err)?;
-            Manifest {
+            let manifest = Manifest {
                 version: 1,
                 authority: None,
                 transform: TRANSFORM_VERSION.into(),
                 progress: ProjectionProgress::default(),
                 segments: vec![],
                 cursor_key: key,
-            }
+            };
+            (manifest, None)
         };
         let projection = Self {
             dir,
@@ -229,7 +230,15 @@ impl Projection {
             active: AtomicBool::new(false),
             poisoned: false,
         };
-        projection.publish(&projection.manifest)?;
+        if let Some(file) = persisted {
+            // Finish an interrupted publication by syncing the validated copy
+            // and its directory entry. Reuse its allocated file during reopen.
+            file.sync_all()
+                .and_then(|()| File::open(&projection.dir)?.sync_all())
+                .map_err(err)?;
+        } else {
+            projection.publish(&projection.manifest)?;
+        }
         // Files absent from the durable manifest are interrupted publication debris.
         let live: BTreeSet<_> = projection
             .manifest
@@ -1750,7 +1759,7 @@ fn regular_metadata(path: &Path) -> Result<Option<fs::Metadata>> {
         Err(error) => Err(err(error)),
     }
 }
-fn read_manifest(path: &Path, expected: usize) -> Result<Vec<u8>> {
+fn read_manifest(path: &Path, expected: usize) -> Result<(File, Vec<u8>)> {
     if expected > MAX_MANIFEST_BYTES {
         return Err("projection manifest byte limit exceeded".into());
     }
@@ -1761,7 +1770,7 @@ fn read_manifest(path: &Path, expected: usize) -> Result<Vec<u8>> {
     if file.read(&mut extra).map_err(err)? != 0 {
         return Err("projection manifest changed size".into());
     }
-    Ok(bytes)
+    Ok((file, bytes))
 }
 struct ManifestHash {
     hash: Sha256,
@@ -1831,6 +1840,27 @@ fn bounded_json(value: &impl Serialize, limit: usize) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod resource_tests {
     use super::*;
+
+    #[test]
+    fn reopen_reuses_the_validated_manifest_at_exact_quota() {
+        use std::os::unix::fs::MetadataExt;
+
+        let scratch = std::env::var_os("TMPDIR").expect("disk-backed test scratch");
+        let dir = tempfile::tempdir_in(scratch).unwrap();
+        let state = dir.path().join("projection");
+        let projection = Projection::open(&state, 64 * 1024 * 1024).unwrap();
+        let manifest = state.join(MANIFEST);
+        let bytes = fs::read(&manifest).unwrap();
+        let original = fs::metadata(&manifest).unwrap();
+        drop(projection);
+
+        let reopened = Projection::open(&state, RESERVE + original.len()).unwrap();
+        assert_eq!(reopened.progress().checkpoint, 0);
+        assert_eq!(fs::read(&manifest).unwrap(), bytes);
+        assert_eq!(fs::metadata(&manifest).unwrap().ino(), original.ino());
+        assert!(!state.join("staging-manifest").exists());
+    }
+
     #[test]
     fn serialization_limit_precedes_growth_and_publication() {
         let mut buffer = ManifestBuffer {
