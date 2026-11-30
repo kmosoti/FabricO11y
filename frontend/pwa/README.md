@@ -1,10 +1,13 @@
 # Experimental optional PWA package
 
-Assemble a separate package from an existing Trunk build using
-`node frontend/pwa/assemble.cjs /absolute/trunk-dist /absolute/new-output`.
-The input must contain exactly the existing four Trunk assets (and optionally
-an empty `.trunk-lock`). The output is independent of the standard static
-archive. Serve its contents at `/pwa/` on an owner-managed HTTPS origin; public
+Assemble a separate package from the browser Evidence desk build with
+`node frontend/pwa/assemble.cjs /absolute/evidence-desk/dist /absolute/new-output`.
+The Vite profile includes one entry module, one stylesheet and the shared
+Rust/Wasm reducer. The assembler checks the input inventory before creating
+the public shell. For the existing Trunk profile, supply the Trunk output
+directory to the same command. Verify either package with
+`node frontend/pwa/verify-package.cjs /absolute/new-output /absolute/frontend-dist`.
+Serve its contents at `/pwa/` on an owner-managed HTTPS origin; public
 files must be accessible without credentials and without redirects. The owner
 continues to provision same-origin authenticated `/api/v1/query` separately.
 Use `/pwa/` and deliberately select **Enable public shell** before opening the
@@ -39,5 +42,6 @@ not proof of server reachability. Treat real device accessibility, screen reader
 rotation, keyboard, safe area and cold/warm/offline measurements as outstanding.
 The standard web and headless packages remain unchanged.
 
-Run source protocol checks with `node frontend/pwa/worker-test.cjs`. These are
+Run source protocol checks with `node frontend/pwa/worker-test.cjs`.
+The Vite package fixture runs with `TMPDIR=/data/tmp node frontend/pwa/vite-package-test.cjs`. These are
 not a substitute for browser lifecycle and real-device tests.
