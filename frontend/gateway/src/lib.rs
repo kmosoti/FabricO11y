@@ -182,7 +182,7 @@ impl QueryPolicy {
                     return Err(Error::InvalidResponse);
                 }
                 let value = bucket.bucket_start_ns;
-                if value % bucket_ns != 0
+                if !value.is_multiple_of(bucket_ns)
                     || value / bucket_ns < low
                     || value / bucket_ns > high
                     || previous.is_some_and(|old| value <= old)
