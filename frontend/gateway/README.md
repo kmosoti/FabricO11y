@@ -34,3 +34,22 @@ cargo test --locked --manifest-path frontend/gateway/Cargo.toml
 
 The output binary is `fabric-ui-gateway`. The default native packages do not
 build, install, or start this adapter.
+
+The optional Activity profile is disabled by default. To provision it, insert
+`--activity-holder=HOLDER --activity-isolated-sources` immediately after the
+HTTPS Origin and before the source arguments. `HOLDER` is a bounded operator
+identifier, not an HTTP identity claim. The second flag is the operator's
+attestation that every configured source is isolated to the authorized holder's
+trust domain; do not enable this profile when differently authorized tenants
+share an origin. Configure one dedicated socket and proxy route for that one
+holder. The independently managed proxy must authenticate that holder and route
+only that holder to the socket. Same-UID peer checks cannot distinguish local
+processes or verify the operator's source-isolation attestation.
+
+Activity requests use the existing query API with explicit half-open start and
+end timestamps, a window of at most 24 hours, a bucket of at least one second,
+and no more than 1,024 intersecting buckets. Run and resource filters are not
+accepted in this profile. The first page can request a backend-selected snapshot;
+subsequent pages must send the complete returned snapshot with the cursor. The
+backend authenticates cursors and enforces their scope and query identity. Rows
+are bounded typed activity aggregates, not raw evidence or a tenant boundary.
