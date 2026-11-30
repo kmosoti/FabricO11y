@@ -117,6 +117,77 @@ fn event_digest(provision: &Provision, version: i64) -> Result<String, JournalEr
     Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+// Reconstruct the complete receipt from the same bounded reducer used for commits.
+fn evaluate_receipt(
+    reducer: &mut Reducer,
+    provision: &Provision,
+    next: i64,
+    input: Evaluation,
+) -> Result<Receipt, JournalError> {
+    let old = reducer.checkpoint().lifecycle;
+    let decision = match reducer.evaluate(input).map_err(|_| JournalError::Invalid)? {
+        Outcome::Applied(decision) => decision,
+        Outcome::Duplicate(_) => return Err(JournalError::Conflict),
+    };
+    let digest = event_digest(provision, next)?;
+    Ok(Receipt {
+        event_id: format!("alert-v1:{digest}"),
+        intent_id: (old != decision.lifecycle).then(|| format!("intent-v1:{digest}")),
+        version: next as u64,
+        decision,
+    })
+}
+
+fn verify_existing_history(db: &Connection, provision: &Provision) -> Result<(), JournalError> {
+    let (count, stored, version, checkpoint): (i64, Vec<u8>, i64, Vec<u8>) = db.query_row(
+        "SELECT (SELECT count(*) FROM alert_state),provision,version,checkpoint FROM alert_state
+         WHERE id=1 AND typeof(provision)='blob' AND length(provision)<=?1
+                    AND typeof(checkpoint)='blob' AND length(checkpoint)<=?1",
+        [MAX_STATE as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    ).map_err(|_| JournalError::Corrupt)?;
+    if count != 1 || !(0..=i64::from(provision.capacity)).contains(&version) {
+        return Err(JournalError::Corrupt);
+    }
+    if stored != encode(provision)? {
+        return Err(JournalError::ScopeMismatch);
+    }
+    let mut reducer = Reducer::new(provision.rule).map_err(|_| JournalError::Corrupt)?;
+    // Project only bounded, correctly typed columns. Keep invalid rows visible
+    // so they fail decoding instead of disappearing from the history.
+    let mut events = db
+        .prepare(
+            "SELECT CASE WHEN typeof(id)='text' AND length(CAST(id AS BLOB))<=?1 THEN id END,
+                expected,
+                CASE WHEN typeof(input)='blob' AND length(input)<=?2 THEN input END,
+                CASE WHEN typeof(receipt)='blob' AND length(receipt)<=?2 THEN receipt END
+         FROM alert_events ORDER BY expected LIMIT ?3",
+        )
+        .map_err(|_| JournalError::Corrupt)?;
+    let mut rows = events
+        .query(params![MAX_ID, MAX_STATE, version + 1])
+        .map_err(|_| JournalError::Corrupt)?;
+    let mut ordinal = 0;
+    while let Some(row) = rows.next().map_err(|_| JournalError::Corrupt)? {
+        let id: String = row.get(0).map_err(|_| JournalError::Corrupt)?;
+        let expected: i64 = row.get(1).map_err(|_| JournalError::Corrupt)?;
+        if ordinal >= version || expected != ordinal || !valid_id(&id) {
+            return Err(JournalError::Corrupt);
+        }
+        ordinal += 1;
+        let input: Vec<u8> = row.get(2).map_err(|_| JournalError::Corrupt)?;
+        let receipt: Vec<u8> = row.get(3).map_err(|_| JournalError::Corrupt)?;
+        let wanted = evaluate_receipt(&mut reducer, provision, ordinal, decode(&input)?)
+            .map_err(|_| JournalError::Corrupt)?;
+        if wanted != decode(&receipt)? {
+            return Err(JournalError::Corrupt);
+        }
+    }
+    if ordinal != version || reducer.checkpoint() != decode(&checkpoint)? {
+        return Err(JournalError::Corrupt);
+    }
+    Ok(())
+}
+
 fn forbidden_state_path(path: &Path) -> bool {
     ["/tmp", "/dev/shm", "/run/shm"]
         .into_iter()
@@ -254,7 +325,7 @@ impl AlertJournal {
         {
             return Err(JournalError::Storage);
         }
-        if existing_only && metadata.len() < 100 {
+        if existing_only && !(100..=8192 * 4096).contains(&metadata.len()) {
             return Err(JournalError::Corrupt);
         }
         drop(file);
@@ -284,33 +355,10 @@ impl AlertJournal {
                     | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )
             .map_err(|_| JournalError::Storage)?;
-            let (count, bytes, version, checkpoint): (i64, Vec<u8>, i64, Vec<u8>) = check.query_row(
-                "SELECT (SELECT count(*) FROM alert_state),provision,version,checkpoint FROM alert_state WHERE id=1", [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            ).map_err(|_| JournalError::Corrupt)?;
-            if count != 1 || version < 0 || version as u64 > u64::from(provision.capacity) {
-                return Err(JournalError::Corrupt);
-            }
-            if bytes != encode(&provision)? {
-                return Err(JournalError::ScopeMismatch);
-            }
-            let checkpoint: Checkpoint = decode(&checkpoint)?;
-            Reducer::restore(provision.rule, checkpoint).map_err(|_| JournalError::Corrupt)?;
-            if (version == 0 && checkpoint != initial) || (version > 0 && checkpoint.last.is_none())
-            {
-                return Err(JournalError::Corrupt);
-            }
-            let (events, distinct, min, max): (i64, i64, Option<i64>, Option<i64>) = check.query_row(
-                "SELECT count(*),count(DISTINCT expected),min(expected),max(expected) FROM alert_events", [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            ).map_err(|_| JournalError::Corrupt)?;
-            if events != version
-                || distinct != version
-                || (version == 0 && (min.is_some() || max.is_some()))
-                || (version > 0 && (min != Some(0) || max != Some(version - 1)))
-            {
-                return Err(JournalError::Corrupt);
-            }
+            check
+                .pragma_update(None, "temp_store", "MEMORY")
+                .map_err(|_| JournalError::Storage)?;
+            verify_existing_history(&check, &provision)?;
         }
         let mut db = if existing_only {
             Connection::open_with_flags(
@@ -808,23 +856,10 @@ impl AlertJournal {
             return Err(JournalError::Full);
         }
         let checkpoint: Checkpoint = decode(&checkpoint)?;
-        let old = checkpoint.lifecycle;
         let mut reducer =
             Reducer::restore(self.provision.rule, checkpoint).map_err(|_| JournalError::Corrupt)?;
-        let decision = match reducer.evaluate(input).map_err(|_| JournalError::Invalid)? {
-            Outcome::Applied(d) => d,
-            Outcome::Duplicate(_) => return Err(JournalError::Conflict),
-        };
         let next = version.checked_add(1).ok_or(JournalError::Full)?;
-        let digest = event_digest(&self.provision, next)?;
-        let event_id = format!("alert-v1:{digest}");
-        let intent_id = (old != decision.lifecycle).then(|| format!("intent-v1:{digest}"));
-        let receipt = Receipt {
-            event_id,
-            intent_id,
-            version: next as u64,
-            decision,
-        };
+        let receipt = evaluate_receipt(&mut reducer, &self.provision, next, input)?;
         tx.execute(
             "INSERT INTO alert_events VALUES(?1,?2,?3,?4)",
             params![request_id, version, input_bytes, encode(&receipt)?],
@@ -1141,6 +1176,45 @@ mod tests {
         drop(journal);
         let journal = AlertJournal::open_existing(&path, provision(4)).unwrap();
         assert_eq!(journal.read("one").unwrap(), Some(receipt));
+    }
+    #[test]
+    fn existing_open_verifies_receipt_only_history_before_migration() {
+        let root = tempfile::tempdir_in(std::env::var_os("TMPDIR").expect("disk TMPDIR")).unwrap();
+        for corrupt in [false, true] {
+            let path = root
+                .path()
+                .join(if corrupt { "inconsistent" } else { "valid" });
+            let p = provision(4);
+            let mut writer = AlertJournal::open(&path, p.clone()).unwrap();
+            let mut receipt = writer
+                .apply("auth", "scope", "first", 0, input(1, 1, 11))
+                .unwrap();
+            drop(writer);
+            let file = path.join("alert.sqlite");
+            let db = Connection::open(&file).unwrap();
+            db.execute_batch(
+                "DROP TABLE alert_intent_work; DROP TABLE alert_work_meta; PRAGMA user_version=0;",
+            )
+            .unwrap();
+            if corrupt {
+                // Well-formed receipt with the wrong decision for the retained input.
+                receipt.decision.lifecycle = Lifecycle::Inactive;
+                db.execute(
+                    "UPDATE alert_events SET receipt=?1 WHERE expected=0",
+                    [encode(&receipt).unwrap()],
+                )
+                .unwrap();
+            }
+            drop(db);
+            let before = fs::read(&file).unwrap();
+            let opened = AlertJournal::open_existing(&path, p);
+            if corrupt {
+                assert!(matches!(opened, Err(JournalError::Corrupt)));
+                assert_eq!(fs::read(&file).unwrap(), before);
+            } else {
+                assert_eq!(opened.unwrap().read("first").unwrap(), Some(receipt));
+            }
+        }
     }
     #[test]
     fn disk_replay_fencing_and_bounded_intents() {
