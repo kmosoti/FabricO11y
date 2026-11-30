@@ -638,6 +638,17 @@ related = ["D-0192"]
 
 
 [[records]]
+id = "D-0306"
+source_path = "knowledge/decisions/D-0306-evidence-desk.md"
+title = "Shared Evidence desk renderer"
+type = "decision"
+status = "accepted"
+date = 2026-11-30
+added_by = "agent"
+human_ratified = false
+related = ["D-0192", "D-0305", "D-0312"]
+
+[[records]]
 id = "D-0307"
 source_path = "knowledge/decisions/D-0307-opt-in-public-shell.md"
 title = "Opt-in public PWA shell"

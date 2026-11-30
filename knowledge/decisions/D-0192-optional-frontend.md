@@ -1,5 +1,9 @@
 # D-0192 · Headless defaults and an optional frontend
 
+The November 30 [Evidence desk decision](D-0306-evidence-desk.md)
+supersedes the Leptos renderer selection below. The shared reducer and
+headless package boundaries continue to apply.
+
 The headless deployment and typed Rust client remain supported. This decision
 supersedes the product-wide UI prohibition in [D-0002](D-0002-cli-pivot-and-converged-telemetry-engine.md).
 [D-0190](D-0190-zero-ui-fabric-client.md) continues to govern the headless client.
