@@ -1,0 +1,6 @@
+{
+  "identifier": "main-query-only",
+  "description": "Local main window may issue the bounded query command.",
+  "windows": ["main"],
+  "permissions": ["allow-query"]
+}

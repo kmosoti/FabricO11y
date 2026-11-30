@@ -29,6 +29,7 @@ pub struct FabricQueryClient {
     endpoint: String,
     credential_file: PathBuf,
     direct_socket: bool,
+    private_credential_file: bool,
 }
 
 impl std::fmt::Debug for FabricQueryClient {
@@ -38,6 +39,7 @@ impl std::fmt::Debug for FabricQueryClient {
             .field("endpoint", &self.endpoint)
             .field("credential_file", &self.credential_file)
             .field("direct_socket", &self.direct_socket)
+            .field("private_credential_file", &self.private_credential_file)
             .finish()
     }
 }
@@ -52,6 +54,7 @@ impl FabricQueryClient {
             endpoint: endpoint.into(),
             credential_file: credential_file.into(),
             direct_socket: true,
+            private_credential_file: false,
         }
     }
 
@@ -67,6 +70,7 @@ impl FabricQueryClient {
             endpoint: endpoint.into(),
             credential_file: credential_file.into(),
             direct_socket: false,
+            private_credential_file: false,
         }
     }
 
@@ -77,10 +81,19 @@ impl FabricQueryClient {
         self
     }
 
+    /// Require private permissions on the same descriptor that supplies the
+    /// direct authentication credential. CLI fallback is disabled under this
+    /// policy because the child would independently reopen the path.
+    #[must_use]
+    pub fn with_private_credential_file(mut self, required: bool) -> Self {
+        self.private_credential_file = required;
+        self
+    }
+
     /// Returns `true` when either direct loopback transport or `fabric-query` is available.
     #[must_use]
     pub fn is_available(&self) -> bool {
-        self.bin_path.is_some()
+        (!self.private_credential_file && self.bin_path.is_some())
             || (self.direct_socket
                 && self
                     .endpoint
@@ -236,6 +249,9 @@ impl FabricQueryClient {
         validate_plan_response(expected, response)
     }
     async fn invoke_plan(&self, command: &str, input: &[u8]) -> Result<CanonicalResponse, String> {
+        if self.private_credential_file {
+            return Err("private credential policy requires direct transport".into());
+        }
         let bin = self
             .bin_path
             .as_ref()
@@ -401,8 +417,9 @@ impl FabricQueryClient {
 
     async fn read_validated_credential(&self) -> Result<String, String> {
         let path = self.credential_file.clone();
+        let require_private = self.private_credential_file;
         tokio::task::spawn_blocking(move || {
-            fabric::query::read_credential_fd(&path, false, MAX_CREDENTIAL_FILE_BYTES)
+            fabric::query::read_credential_fd(&path, require_private, MAX_CREDENTIAL_FILE_BYTES)
         })
         .await
         .map_err(|e| format!("credential file task error: {e}"))?
@@ -413,6 +430,9 @@ impl FabricQueryClient {
         args: &[&str],
         timeout: Duration,
     ) -> Result<serde_json::Value, String> {
+        if self.private_credential_file {
+            return Err("private credential policy requires direct transport".into());
+        }
         let Some(bin) = &self.bin_path else {
             return Err("fabric-query binary not found".into());
         };
@@ -523,6 +543,104 @@ mod tests {
             Some(OsStr::new("/data/fabrico11y/reader.token"))
         )));
         assert!(envs.contains(&(OsStr::new("FABRIC_CREDENTIAL"), None)));
+    }
+
+    #[tokio::test]
+    async fn private_credential_policy_checks_actual_direct_authentication_read() {
+        use std::{
+            net::TcpListener,
+            os::unix::fs::PermissionsExt,
+            time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+        };
+        struct Dir(PathBuf);
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let base = PathBuf::from(std::env::var_os("TMPDIR").expect("disk TMPDIR"));
+        assert!(!base.starts_with("/tmp") && !base.starts_with("/dev/shm"));
+        let root = Dir(base.join(format!(
+            "fabric-private-credential-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        std::fs::create_dir(&root.0).unwrap();
+        std::fs::set_permissions(&root.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = root.0.join("credential");
+        let token = "dedicated-private-authentication-token";
+        std::fs::write(&path, token).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let ordinary = FabricQueryClient::with_bin(None, &endpoint, &path);
+        let strict = ordinary.clone().with_private_credential_file(true);
+        assert_eq!(ordinary.read_validated_credential().await.unwrap(), token);
+        assert!(
+            strict
+                .exchange_direct(CanonicalRequest::Progress)
+                .await
+                .unwrap_err()
+                .contains("private")
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(
+            strict
+                .invoke(&["progress"], Duration::from_secs(1))
+                .await
+                .unwrap_err()
+                .contains("requires direct")
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        listener.set_nonblocking(false).unwrap();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let hello: ClientHello = serde_json::from_slice(
+                &fabric::canonical::read_frame(&mut stream, deadline).unwrap(),
+            )
+            .unwrap();
+            let (nonce, challenge) =
+                fabric::canonical::build_server_challenge(&hello.client_nonce, [token]).unwrap();
+            fabric::canonical::write_frame(
+                &mut stream,
+                &serde_json::to_vec(&challenge).unwrap(),
+                deadline,
+            )
+            .unwrap();
+            let proof: fabric::canonical::ClientProof = serde_json::from_slice(
+                &fabric::canonical::read_frame(&mut stream, deadline).unwrap(),
+            )
+            .unwrap();
+            let body = fabric::canonical::read_frame(&mut stream, deadline).unwrap();
+            assert!(fabric::canonical::verify_client_proof(
+                token,
+                &hello.client_nonce,
+                &nonce,
+                &proof.proof
+            ));
+            assert!(fabric::canonical::verify_request_mac(
+                token,
+                &hello.client_nonce,
+                &nonce,
+                &body,
+                &proof.request_mac
+            ));
+        });
+        assert!(
+            strict
+                .exchange_direct(CanonicalRequest::Progress)
+                .await
+                .is_err()
+        );
+        peer.join().unwrap();
     }
 
     #[tokio::test]
