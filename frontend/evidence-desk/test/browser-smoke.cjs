@@ -162,6 +162,11 @@ async function wait(fn, ms=10000) { const end=Date.now()+ms; let last; while(Dat
       cmd: 'Emulation.setDeviceMetricsOverride',
       params: {width:320, height:800, deviceScaleFactor:1, mobile:true},
     });
+    const narrowRun = await find('button.row');
+    await keys(narrowRun, '\uE007');
+    await wait(async () => requests.at(-1)?.operation?.operation === 'run_summary' && await status() === 'Results ready');
+    assert.equal(requests.at(-1).filter.run.run_id, run);
+    assert.ok(await js("return [...document.querySelectorAll('.summary dt')].some(term => term.textContent === 'Observations' && term.nextElementSibling.textContent === '1')"));
     await checkAccessibility('Narrow run summary');
     const widths = await js('return [document.documentElement.scrollWidth, document.documentElement.clientWidth]');
     assert.equal(widths[1], 320, `unexpected viewport ${widths}`);
@@ -223,7 +228,7 @@ async function wait(fn, ms=10000) { const end=Date.now()+ms; let last; while(Dat
     assert.equal(await js('return document.querySelector(".ledger li:nth-child(2) .row").id'), 'selected-run');
     await keys(await find('.summary .section-title button'), '\uE007');
     await wait(() => js('return document.activeElement === document.querySelector(".ledger li:nth-child(2) .row")'));
-    assert.equal(requests.length, 11, 'unexpected synthetic requests');
+    assert.equal(requests.length, maxRequests, 'unexpected synthetic requests');
     console.log('Synthetic desktop browser smoke passed: list, summary, focus, cancellation, retry, denied, narrow reflow.');
   } finally {
     if(session) { try { await call(wd,'DELETE',`/session/${session}`); } catch {} }
