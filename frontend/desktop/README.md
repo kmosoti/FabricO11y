@@ -10,6 +10,7 @@ with the `wasm32-unknown-unknown` target, Node with npm, and the Fedora Tauri
 development packages for GTK 3 and WebKitGTK 4.1.
 
 ```sh
+export CARGO_TARGET_DIR=/data/cargo-target TMPDIR=/data/tmp
 frontend/evidence-desk/build-wasm.sh
 (cd frontend/evidence-desk && npm ci && npm run check && npm run build:desktop)
 cargo build --manifest-path frontend/desktop/Cargo.toml --locked --release
