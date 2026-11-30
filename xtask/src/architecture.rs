@@ -209,7 +209,12 @@ pub fn check(root: &Path) -> Result<(), String> {
     for (manifest, members, defaults) in [
         (
             "frontend/Cargo.toml",
-            &["fabric-app-core", "fabric-app-parity", "fabric-ui-dom"][..],
+            &[
+                "fabric-app-core",
+                "fabric-app-parity",
+                "fabric-app-wasm",
+                "fabric-ui-dom",
+            ][..],
             &["fabric-app-core"][..],
         ),
         (
@@ -358,12 +363,18 @@ mod tests {
             "packages": [
                 {"id":"core", "name":"fabric-app-core", "dependencies":[{"name":"serde"}]},
                 {"id":"dom", "name":"fabric-ui-dom", "dependencies":[{"name":"leptos"}]},
-                {"id":"parity", "name":"fabric-app-parity", "dependencies":[]}
+                {"id":"parity", "name":"fabric-app-parity", "dependencies":[]},
+                {"id":"wasm", "name":"fabric-app-wasm", "dependencies":[{"name":"fabric-app-core"}, {"name":"serde_json"}]}
             ],
-            "workspace_members":["core", "dom", "parity"],
+            "workspace_members":["core", "dom", "parity", "wasm"],
             "workspace_default_members":["core"]
         });
-        let members = ["fabric-app-core", "fabric-ui-dom", "fabric-app-parity"];
+        let members = [
+            "fabric-app-core",
+            "fabric-ui-dom",
+            "fabric-app-parity",
+            "fabric-app-wasm",
+        ];
         assert!(
             super::check_optional_metadata(&metadata, &policy, &members, &["fabric-app-core"])
                 .is_ok()
@@ -380,6 +391,12 @@ mod tests {
                 .is_err()
         );
         metadata["packages"][0]["dependencies"] = serde_json::json!([]);
+        metadata["packages"][3]["dependencies"] = serde_json::json!([{ "name": "tokio" }]);
+        assert!(
+            super::check_optional_metadata(&metadata, &policy, &members, &["fabric-app-core"])
+                .is_err()
+        );
+        metadata["packages"][3]["dependencies"] = serde_json::json!([]);
         metadata["workspace_members"] = serde_json::json!(["core", "dom"]);
         assert!(
             super::check_optional_metadata(&metadata, &policy, &members, &["fabric-app-core"])

@@ -344,6 +344,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fabric-app-wasm"
+version = "0.2.0-rc.1"
+dependencies = [
+ "fabric-app-core",
+ "fabric-query-contract",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "fabric-ops"
 version = "0.2.0-rc.1"
 

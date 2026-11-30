@@ -1,0 +1,26 @@
+{
+  "name": "fabric-evidence-desk",
+  "private": true,
+  "version": "0.2.0-rc.1",
+  "type": "module",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "build": "vite build",
+    "test": "node --test test/*.test.mjs",
+    "build:desktop": "vite build --mode desktop --outDir dist-desktop",
+    "prebuild": "node ./verify-wasm.mjs",
+    "prebuild:desktop": "node ./verify-wasm.mjs"
+  },
+  "dependencies": {
+    "@solidjs/web": "2.0.4",
+    "@tauri-apps/api": "2.13.0",
+    "solid-js": "2.0.4"
+  },
+  "devDependencies": {
+    "@solidjs/vite-plugin": "3.0.1",
+    "@tailwindcss/vite": "4.3.5",
+    "tailwindcss": "4.3.5",
+    "typescript": "7.0.2",
+    "vite": "8.4.0"
+  }
+}
