@@ -242,6 +242,11 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Install Node for the shared renderer
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26.13.1'
+          package-manager-cache: false
       - name: Build and inspect the optional static archive
         shell: bash
         env:
@@ -254,7 +259,7 @@ jobs:
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]
           export TMPDIR="$RUNNER_TEMP"
           tools="$RUNNER_TEMP/web-tools"
-          mkdir -p "$tools/bin" "$tools/bindgen" "$RUNNER_TEMP/web-dist" "$RUNNER_TEMP/web-stage" "$RUNNER_TEMP/web-inspect" web-preflight
+          mkdir -p "$tools/bin" "$RUNNER_TEMP/web-stage" "$RUNNER_TEMP/web-inspect" web-preflight
           product_rust=$(sed -En 's/^channel = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' rust-toolchain.toml)
           test -n "$product_rust"
           if ! rustup run "$product_rust" rustc --version >/dev/null 2>&1; then
@@ -263,15 +268,6 @@ jobs:
           test "$(rustup run "$product_rust" rustc --version | cut -d' ' -f2)" = "$product_rust"
           rustup target add --toolchain "$product_rust" wasm32-unknown-unknown
           printf 'FABRIC_PRODUCT_RUST=%s\n' "$product_rust" >> "$GITHUB_ENV"
-          curl --fail --location --retry 3 --max-time 120 -o "$tools/trunk.tar.gz" https://github.com/trunk-rs/trunk/releases/download/v0.22.1/trunk-x86_64-unknown-linux-musl.tar.gz
-          printf '%s  %s\n' a1fe5cd6b053f5a76f66b598d296022a7f06f56def6013cc16cd6897d53f5363 "$tools/trunk.tar.gz" | sha256sum -c -
-          tar -xzf "$tools/trunk.tar.gz" -C "$tools/bin" trunk
-          curl --fail --location --retry 3 --max-time 120 -o "$tools/bindgen.tar.gz" https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz
-          printf '%s  %s\n' 9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f "$tools/bindgen.tar.gz" | sha256sum -c -
-          tar -xzf "$tools/bindgen.tar.gz" -C "$tools/bindgen"
-          cp "$tools/bindgen/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl/wasm-bindgen" "$tools/bin/wasm-bindgen"
-          test "$("$tools/bin/trunk" --version)" = 'trunk 0.22.1'
-          test "$("$tools/bin/wasm-bindgen" --version)" = 'wasm-bindgen 0.2.130'
           curl --fail --location --retry 3 --max-time 120 -o "$tools/binaryen.tar.gz" https://github.com/WebAssembly/binaryen/releases/download/version_131/binaryen-version_131-x86_64-linux.tar.gz
           printf '%s  %s\n' b5bf1f0eaf17c63ee588ff7a5954dc8f6ce2c26989051c66f24dfe9ece3e46db "$tools/binaryen.tar.gz" | sha256sum -c -
           mkdir -p "$tools/binaryen"
@@ -280,49 +276,36 @@ jobs:
           printf '%s  %s\n' bad4b6524b2c8e4b27b9aa69bde1a4b9a05ec8887c77ef0d34300f5825acd97c "$tools/bin/wasm-opt" | sha256sum -c -
           "$tools/bin/wasm-opt" --version | grep -F 'version 131'
           export PATH="$tools/bin:$PATH"
+          export RUSTUP_TOOLCHAIN="$product_rust"
           cargo fetch --locked --manifest-path frontend/Cargo.toml
-          # An explicit Rust asset selects wasm-opt z; implicit Trunk discovery disables it.
-          html=frontend/fabric-ui-dom/preflight-build.html
-          trap 'rm -f "$html"' EXIT
-          sed 's#</head>#<link data-trunk rel="rust" data-wasm-opt="z"></head>#' frontend/fabric-ui-dom/index.html > "$html"
-          (cd frontend/fabric-ui-dom && trunk build preflight-build.html --release --locked --offline --html-output index.html --dist "$RUNNER_TEMP/web-dist")
-          rm -f "$html"
-          trap - EXIT
-          dist="$RUNNER_TEMP/web-dist"
-          shopt -s nullglob dotglob
-          assets=()
-          css=0 js=0 wasm=0 index=0
-          for f in "$dist"/*; do
-            test -f "$f" && test ! -L "$f"
-            case "${f##*/}" in
-              index.html) ((index+=1)); assets+=("$f") ;;
-              *.css) ((css+=1)); assets+=("$f") ;;
-              *.js) ((js+=1)); assets+=("$f") ;;
-              *.wasm) ((wasm+=1)); assets+=("$f") ;;
-              .trunk-lock) test ! -s "$f" ;;
-              *) printf 'Unexpected build output: %s\n' "${f##*/}" >&2; exit 1 ;;
-            esac
-          done
-          test "$index" -eq 1 && test "$css" -eq 1 && test "$js" -eq 1 && test "$wasm" -eq 1
-          test "${#assets[@]}" -eq 4
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/web-cargo"
+          export CARGO_BUILD_TARGET_DIR="$CARGO_TARGET_DIR"
+          frontend/evidence-desk/build-wasm.sh
+          wasm=frontend/evidence-desk/public/fabric_app_wasm.wasm
+          wasm-opt -Oz "$wasm" -o "$tools/reducer.wasm"
+          cp "$tools/reducer.wasm" "$wasm"
+          (cd frontend/evidence-desk && npm ci && npm run check && npm run build && npm run build:desktop && npm test)
+          dist="$PWD/frontend/evidence-desk/dist"
+          node -e 'require("./frontend/pwa/vite-input.cjs")(process.argv[1])' "$dist"
           prefix="fabrico11y-web-$RELEASE_TAG"
           stage="$RUNNER_TEMP/web-stage/$prefix"
           mkdir -p "$stage/assets"
-          cp "${assets[@]}" "$stage/assets/"
+          cp -r "$dist/." "$stage/assets/"
           test -f LICENSE && test ! -L LICENSE
           cp LICENSE "$stage/LICENSE"
-          (cd "$stage" && sha256sum LICENSE assets/* > SHA256SUMS)
+          (cd "$stage" && sha256sum LICENSE assets/index.html assets/fabric_app_wasm.wasm assets/assets/* > SHA256SUMS)
+          npm_lock=$(sha256sum frontend/evidence-desk/package-lock.json | cut -d' ' -f1)
           frontend_lock=$(sha256sum frontend/Cargo.lock | cut -d' ' -f1)
           gateway_lock=$(sha256sum frontend/gateway/Cargo.lock | cut -d' ' -f1)
           jq -n --arg commit "$GITHUB_SHA" --arg tree "$SOURCE_TREE" --arg tag "$RELEASE_TAG" \
-            --arg frontend_lock_sha256 "$frontend_lock" --arg gateway_lock_sha256 "$gateway_lock" --arg rust "$FABRIC_PRODUCT_RUST" \
-            '{schema:"fabrico11y.web.preflight.v1",commit:$commit,tree:$tree,tag:$tag,frontend_lock_sha256:$frontend_lock_sha256,gateway_lock_sha256:$gateway_lock_sha256,rust:$rust,trunk:"0.22.1",wasm_bindgen:"0.2.130",wasm_opt:"version_131",build:"release; wasm-opt z",profile:"static preflight only"}' > "$stage/MANIFEST.json"
+            --arg rust "$FABRIC_PRODUCT_RUST" --arg npm_lock_sha256 "$npm_lock" --arg frontend_lock_sha256 "$frontend_lock" --arg gateway_lock_sha256 "$gateway_lock" \
+            '{schema:"fabrico11y.web.preflight.v2",commit:$commit,tree:$tree,tag:$tag,frontend_lock_sha256:$frontend_lock_sha256,gateway_lock_sha256:$gateway_lock_sha256,rust:$rust,npm_lock_sha256:$npm_lock_sha256,node:"26.13.1",renderer:"SolidJS",wasm_opt:"version_131",build:"release; wasm-opt Oz",profile:"static preflight only"}' > "$stage/MANIFEST.json"
           printf '%s\n' 'Static web preflight only. No service, gateway or authentication is included.' > "$stage/README.txt"
           archive="web-preflight/$prefix.tar.gz"
           tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$RUNNER_TEMP/web-stage" -cf - "$prefix" | gzip -n > "$archive"
           (cd web-preflight && sha256sum "$prefix.tar.gz" > SHA256SUMS && sha256sum --check --strict SHA256SUMS)
           tar -tzf "$archive" > "$RUNNER_TEMP/web-members"
-          test "$(wc -l < "$RUNNER_TEMP/web-members")" -eq 10
+          test "$(wc -l < "$RUNNER_TEMP/web-members")" -eq 11
           tar -xzf "$archive" -C "$RUNNER_TEMP/web-inspect" --no-same-owner --no-same-permissions
           (cd "$RUNNER_TEMP/web-inspect/$prefix" && sha256sum --check --strict SHA256SUMS)
           cmp "$stage/MANIFEST.json" "$RUNNER_TEMP/web-inspect/$prefix/MANIFEST.json"
@@ -347,7 +330,7 @@ jobs:
           printf 'runner=%s chrome=%s driver=%s node=%s\n' "$ImageVersion" "$chrome_version" "$driver_version" "$(node --version)"
           stage="$RUNNER_TEMP/web-stage/fabrico11y-web-$RELEASE_TAG"
           (cd "$stage" && sha256sum --check --strict SHA256SUMS)
-          node frontend/fixtures/browser-smoke.cjs "$stage/assets"
+          node frontend/evidence-desk/test/browser-smoke.cjs "$stage/assets"
           (cd "$stage" && sha256sum --check --strict SHA256SUMS)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -365,21 +348,23 @@ jobs:
           test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]
           export TMPDIR="$RUNNER_TEMP"
-          dist="$RUNNER_TEMP/web-dist"
+          dist="$PWD/frontend/evidence-desk/dist"
           prefix="fabrico11y-pwa-$RELEASE_TAG"
           stage="$RUNNER_TEMP/pwa-stage/$prefix"
           inspect="$RUNNER_TEMP/pwa-inspect"
           mkdir -p "$stage" "$inspect" pwa-preflight
           node frontend/pwa/worker-test.cjs
+          node frontend/pwa/vite-package-test.cjs
           node frontend/pwa/assemble.cjs "$dist" "$stage/pwa"
           node frontend/pwa/verify-package.cjs "$stage/pwa" "$dist"
           test -f LICENSE && test ! -L LICENSE
           cp LICENSE "$stage/LICENSE"
-          (cd "$dist" && sha256sum index.html *.css *.js *.wasm) > "$stage/SOURCE-SHA256SUMS"
+          (cd "$dist" && sha256sum index.html fabric_app_wasm.wasm assets/*.css assets/*.js) > "$stage/SOURCE-SHA256SUMS"
+          npm_lock=$(sha256sum frontend/evidence-desk/package-lock.json | cut -d' ' -f1)
           frontend_lock=$(sha256sum frontend/Cargo.lock | cut -d' ' -f1)
           jq -n --arg commit "$GITHUB_SHA" --arg tree "$SOURCE_TREE" --arg tag "$RELEASE_TAG" \
-            --arg frontend_lock_sha256 "$frontend_lock" --arg rust "$FABRIC_PRODUCT_RUST" --arg generation "$(jq -er .generation "$stage/pwa/build.json")" \
-            '{schema:"fabrico11y.pwa.preflight.v1",commit:$commit,tree:$tree,tag:$tag,frontend_lock_sha256:$frontend_lock_sha256,generation:$generation,rust:$rust,trunk:"0.22.1",wasm_bindgen:"0.2.130",wasm_opt:"version_131",build:"release; wasm-opt z",profile:"optional PWA static preflight only"}' > "$stage/MANIFEST.json"
+            --arg rust "$FABRIC_PRODUCT_RUST" --arg npm_lock_sha256 "$npm_lock" --arg frontend_lock_sha256 "$frontend_lock" --arg generation "$(jq -er .generation "$stage/pwa/build.json")" \
+            '{schema:"fabrico11y.pwa.preflight.v2",commit:$commit,tree:$tree,tag:$tag,frontend_lock_sha256:$frontend_lock_sha256,generation:$generation,rust:$rust,npm_lock_sha256:$npm_lock_sha256,node:"26.13.1",renderer:"SolidJS",wasm_opt:"version_131",build:"release; wasm-opt Oz",profile:"optional PWA static preflight only"}' > "$stage/MANIFEST.json"
           (cd "$stage" && find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS && sha256sum --check --strict SHA256SUMS)
           test -z "$(find "$stage" ! -type d ! -type f -print -quit)"
           test "$(find "$stage" -type f | wc -l)" -eq 16
