@@ -154,6 +154,8 @@ canonical receiver's exclusive local SQLite ledger. It accepts native TCP
 exchanges over the existing mutual handshake with a distinct credential per
 principal. Each grant binds one principal, scope, credential generation and
 operation permissions. Review attribution comes from the owner's provision.
+Startup checks that the enrolled credentials fit within the handshake proof
+limit before opening the issuer ledger.
 
 ```mermaid
 flowchart LR

@@ -2275,6 +2275,72 @@ fn alert_inbox_real_serve_config_and_cli_process() {
 }
 
 #[test]
+fn issuer_proof_limit_refuses_before_opening_the_ledger() {
+    use crate::issuer_config::{IssuerPrincipal, IssuerProvision, IssuerScope};
+
+    let root = tempfile::tempdir_in(std::env::var_os("TMPDIR").expect("disk scratch")).unwrap();
+    let config = config(root.path());
+    let maximum =
+        canonical::MAX_SERVER_PROOFS - 1 - config.nodes.len() - config.decision_writers.len();
+    let mut profile = IssuerProvision {
+        restore_epoch: 1,
+        policy_sha256: [0x02; 32],
+        physical_reserve_bytes: 1 << 20,
+        aggregate_bytes: 4096,
+        rosters: Vec::new(),
+        scopes: ["proof-limit-a", "proof-limit-b"]
+            .map(|name| IssuerScope {
+                name: name.into(),
+                allowed_origin: "origin".into(),
+                max_bytes: 2048,
+                max_rows: 1,
+                principals: Vec::new(),
+            })
+            .into(),
+    };
+    let token = |i| format!("issuer-proof-fixture-secret-{i}");
+    for i in 0..=maximum {
+        let name = format!("issuer-{i}");
+        let path = root.path().join(&name);
+        fs::write(&path, token(i)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        profile.scopes[i % 2].principals.push(IssuerPrincipal {
+            name,
+            credential_generation: 1,
+            credential_file: path,
+            can_submit_corpus: false,
+            can_freeze_snapshot: false,
+            can_seal_review: false,
+            can_accept_review: false,
+            review_author: None,
+            disclose_receipts: true,
+        });
+    }
+    assert!(matches!(
+        Server::open_with_issuer(config.clone(), profile.clone()),
+        Err(error) if error == "server credential proof limit exceeded"
+    ));
+    assert!(!config.storage.exists());
+    assert!(!config.projection.exists());
+
+    profile.scopes[maximum % 2].principals.pop().unwrap();
+    let server = Server::open_with_issuer(config, profile).unwrap();
+    let address = server.address();
+    let stop = server.stop_handle();
+    let task = thread::spawn(move || server.serve().unwrap());
+    assert!(matches!(
+        exchange(&address, READER, &Request::Progress),
+        Response::Progress { .. }
+    ));
+    assert!(matches!(
+        exchange(&address, &token(maximum - 1), &Request::Progress),
+        Response::Error { error } if error == "issuer credential cannot perform this operation"
+    ));
+    stop.store(true, Ordering::SeqCst);
+    task.join().unwrap();
+}
+
+#[test]
 fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt() {
     use crate::issuer_config::{IssuerPrincipal, IssuerProvision, IssuerScope};
     use fabric_corpus::{Attestation, Kind, Predicate, Relation, RevisionBody, SourceClaim};
