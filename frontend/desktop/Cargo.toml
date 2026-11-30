@@ -4,15 +4,21 @@ version = "0.2.0-rc.1"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
+description = "Scope-bound desktop investigation of Fabric telemetry"
+rust-version = "1.100"
 
 [workspace]
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
 
 [dependencies]
 fabric = { path = "../../fabric" }
 fabric-client = { path = "../../fabric-client" }
 fabric-ui-gateway-core = { path = "../gateway" }
-tauri = { version = "=2.12.7" }
+tauri = "=2.13.0"
 tokio = { version = "1", features = ["sync"] }
 
 [build-dependencies]
-tauri-build = "=2.7.6"
+tauri-build = "=2.8.0"

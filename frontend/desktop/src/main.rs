@@ -2,7 +2,7 @@
 use fabric_client::FabricQueryClient;
 use fabric_ui_gateway_core::{MAX_INPUT_BYTES, QueryPolicy};
 use std::{env, net::SocketAddr, path::PathBuf};
-use tauri::{Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tokio::sync::Semaphore;
 
 struct LocalQuery {
