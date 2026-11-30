@@ -67,7 +67,7 @@ pub(crate) const MAX_COMPACT_SEALED_FILE_BYTES: u64 = 24 * 1024 * 1024;
 pub(crate) const MAX_COMPACT_GROUP_BYTES: u64 = 48 * 1024 * 1024;
 pub(crate) const MAX_COMPACT_OUTPUT_BYTES: u64 = 64 * 1024 * 1024;
 
-const REPLACE_INTENT_FILE: &str = ".replace-intent.json";
+pub(crate) const REPLACE_INTENT_FILE: &str = ".replace-intent.json";
 const REPLACE_EPOCH_FILE: &str = ".replace-epoch";
 const REPLACED_INPUTS_FILE: &str = ".replaced-inputs.json";
 const UNCOMMITTED_PARTITIONS_FILE: &str = ".uncommitted-partitions.json";
@@ -245,7 +245,7 @@ impl Sha256 {
         }
     }
 
-    pub(crate) fn finish_hex(mut self) -> String {
+    fn finish_words(mut self) -> [u32; 8] {
         let total_bits = self.total_len.wrapping_mul(8);
         self.block[self.block_len] = 0x80;
         self.block_len += 1;
@@ -259,8 +259,25 @@ impl Sha256 {
         self.block[56..64].copy_from_slice(&total_bits.to_be_bytes());
         let blk = self.block;
         Self::compress(&mut self.state, &blk);
+        self.state
+    }
+
+    pub(crate) fn finish(self) -> [u8; 32] {
+        let mut digest = [0; 32];
+        for (chunk, word) in digest
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(self.finish_words())
+        {
+            *chunk = word.to_be_bytes();
+        }
+        digest
+    }
+
+    pub(crate) fn finish_hex(self) -> String {
         let mut hex = String::with_capacity(64);
-        for word in self.state {
+        for word in self.finish_words() {
             use std::fmt::Write as _;
             let _ = write!(&mut hex, "{word:08x}");
         }
@@ -1362,7 +1379,7 @@ pub(crate) fn validate_olap_domain(domain: &str) -> Result<&'static str, String>
         .ok_or_else(|| format!("unsupported or invalid OLAP domain {domain:?}"))
 }
 
-fn validate_single_normal_filename(name: &str, label: &str) -> Result<(), String> {
+pub(crate) fn validate_single_normal_filename(name: &str, label: &str) -> Result<(), String> {
     if name.is_empty()
         || name == "."
         || name == ".."
@@ -1777,6 +1794,36 @@ pub(crate) fn acquire_maintenance_lock(
     open_and_lock_state_file(layout, ".olap-maintenance.lock", LockMode::ExclusiveWait)?
         .map(MaintenanceLockGuard)
         .ok_or_else(|| "failed acquiring maintenance lock".to_owned())
+}
+
+/// A read-only maintenance snapshot. The shared lock is not a mutation token.
+pub(crate) struct RetentionSnapshot {
+    _lock: File,
+    pub(crate) pending: BTreeSet<(String, NaiveDate)>,
+}
+
+pub(crate) fn read_retention_snapshot(layout: &StorageLayout) -> Result<RetentionSnapshot, String> {
+    let data_fd = open_anchor_data_dir(layout)?;
+    let state_fd = open_child_dir_nofollow(&data_fd, "state", "state dir")?
+        .ok_or("missing retention state directory")?;
+    let name = ".olap-maintenance.lock";
+    let (lock, lock_meta) = open_regular_file_in_dir_nofollow(&state_fd, name, "maintenance lock")?
+        .ok_or("missing retention maintenance lock")?;
+    lock.try_lock_shared()
+        .map_err(|e| format!("retention maintenance snapshot unavailable: {e:?}"))?;
+    let path = proc_fd_child_path(&state_fd, name, "maintenance lock")?;
+    let current = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !current.is_file() || current.dev() != lock_meta.dev() || current.ino() != lock_meta.ino() {
+        return Err("retention maintenance lock changed".into());
+    }
+    // Preserve even stale pending markers. Reading a preview never reclaims them.
+    let pending = read_uncommitted_refs_on_fd(&state_fd, &layout.state_dir())?
+        .into_keys()
+        .collect();
+    Ok(RetentionSnapshot {
+        _lock: lock,
+        pending,
+    })
 }
 
 type UncommittedRefMap = BTreeMap<(String, NaiveDate), BTreeSet<PersistedUncommittedFile>>;
