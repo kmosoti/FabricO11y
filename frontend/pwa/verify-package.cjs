@@ -1,5 +1,5 @@
 'use strict';
-// Check an assembled package against the exact Trunk input, before or after archiving.
+// Check an assembled package against the exact renderer input, before or after archiving.
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -26,7 +26,8 @@ assert.ok(Array.isArray(descriptor.assets) && descriptor.assets.length === 8);
 const names = descriptor.assets.map(a => a.path);
 assert.equal(new Set(names).size, names.length);
 const findOne = re => { const matches = names.filter(n => re.test(n)); assert.equal(matches.length,1); return matches[0]; };
-const css=findOne(/^style-[a-f0-9]+\.css$/), js=findOne(/^fabric-ui-dom-[a-f0-9]+\.js$/), wasm=findOne(/^fabric-ui-dom-[a-f0-9]+_bg\.wasm$/);
+const vite = fs.existsSync(path.join(dist, 'assets')) ? require('./vite-input.cjs')(dist) : null;
+const [css, js, wasm] = vite ? vite.names.slice(1) : [findOne(/^style-[a-f0-9]+\.css$/), findOne(/^fabric-ui-dom-[a-f0-9]+\.js$/), findOne(/^fabric-ui-dom-[a-f0-9]+_bg\.wasm$/)];
 assert.deepEqual([...names].sort(), ['icon-180.png','icon-192.png','icon-512.png','index.html','manifest.webmanifest',css,js,wasm].sort());
 assert.deepEqual(listing(path.join(bundle,'app')), [...names,'sw.js'].sort());
 for (const a of descriptor.assets) {
@@ -37,7 +38,7 @@ for (const a of descriptor.assets) {
 assert.ok(descriptor.assets.reduce((n,a)=>n+a.size,0) <= 8*1024*1024);
 const expectedWorker = `const SHELL = ${JSON.stringify(descriptor)};\n` + fs.readFileSync(path.join(__dirname,'cache-worker.js'),'utf8');
 assert.equal(file('app/sw.js').toString('utf8'),expectedWorker);
-for (const name of [css,js,wasm]) assert.deepEqual(file('app/'+name),fs.readFileSync(path.join(dist,name)));
+for (const name of [css,js,wasm]) assert.deepEqual(file('app/'+name),fs.readFileSync(vite ? vite.inputPaths.get(name) : path.join(dist,name)));
 assert.deepEqual(file('index.html'),fs.readFileSync(path.join(__dirname,'setup.html')));
 assert.deepEqual(file('setup.js'),fs.readFileSync(path.join(__dirname,'setup.js')));
 for (const size of [180,192,512]) {
