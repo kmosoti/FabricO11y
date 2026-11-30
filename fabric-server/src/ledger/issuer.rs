@@ -11,7 +11,7 @@ use fabric_corpus::{RevisionBody, SourceClaim};
 use fabric_evidence::issuer::{
     self, Binding, Decision, Grant, Prior, Receipt, RecordKind, Request,
 };
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{DropBehavior, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -674,6 +674,7 @@ impl Ledger {
         provision: &IssuerProvision,
         principals: &[ProvisionedPrincipal],
     ) -> Result<(), String> {
+        self.require_canonical_connection()?;
         if self.engine.is_some()
             || provision.physical_reserve_bytes < RESERVE
             || provision.physical_reserve_bytes >= self.quota
@@ -817,6 +818,7 @@ impl Ledger {
         peer: &Binding,
         request: &Request,
     ) -> Result<Receipt, String> {
+        self.require_canonical_connection()?;
         if self.engine.is_some() || self.authority != peer.receiver {
             return Err("issuer request denied".into());
         }
@@ -824,139 +826,8 @@ impl Ledger {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(issuer_write_error)?;
-        let active = activation(&tx)?
-            .filter(|a| a.epoch == peer.restore_epoch)
-            .ok_or("issuer request denied")?;
-        let grant = current_grant(&tx, peer)?.ok_or("issuer request denied")?;
-        let scope = tx.query_row(
-            "SELECT CASE WHEN typeof(origin)='text' AND octet_length(origin) BETWEEN 1 AND 128 THEN origin END,
-             row_limit,byte_limit,frontier,used_bytes FROM issuer_scope WHERE epoch=?1 AND name=?2",
-            params![active.epoch, peer.scope],
-            |row| Ok(Scope {
-                origin: row.get(0)?, row_limit: row.get(1)?, byte_limit: row.get(2)?,
-                frontier: row.get(3)?, used_bytes: row.get(4)?,
-            }),
-        ).optional().map_err(err)?.ok_or("issuer request denied")?;
-        let decision = issuer::decide(peer, &grant, request, scope.frontier, |key| {
-            let found: Option<(Vec<u8>, u64)> = tx
-                .query_row(
-                    "SELECT CASE WHEN typeof(request_sha256)='blob' AND octet_length(request_sha256)=32
-                     THEN request_sha256 END,ordinal FROM issuer_record
-                 WHERE epoch=?1 AND scope=?2 AND principal=?3 AND command_id=?4",
-                    params![key.restore_epoch, key.scope, key.principal, key.command_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-                .map_err(|_| issuer::Error::ReceiptUnavailable)?;
-            found
-                .map(|(digest, ordinal)| {
-                    Ok(Prior {
-                        request_digest: digest
-                            .try_into()
-                            .map_err(|_| issuer::Error::InconsistentReceipt)?,
-                        ordinal,
-                    })
-                })
-                .transpose()
-        })
-        .map_err(issuer_error)?;
-        let (command_sha256, ordinal) = match decision {
-            Decision::Replay(prior) => {
-                let readback = read_record_in_transaction(
-                    &tx,
-                    peer,
-                    &active,
-                    &issuer::ReadRecord {
-                        kind: request.kind,
-                        ordinal: prior.ordinal,
-                        receiver: peer.receiver.clone(),
-                        scope: peer.scope.clone(),
-                        restore_epoch: active.epoch,
-                        record_sha256: Sha256::digest(&request.canonical_record).into(),
-                    },
-                )
-                .map_err(|_| "issuer receipt mismatch")?;
-                let receipt = readback.receipt;
-                if receipt.principal != peer.principal
-                    || receipt.command_id != request.command_id
-                    || receipt.source != request.source
-                    || readback.canonical_record != request.canonical_record
-                {
-                    return Err("issuer receipt mismatch".into());
-                }
-                return Ok(receipt);
-            }
-            Decision::Commit {
-                request_digest,
-                ordinal,
-            } => (request_digest, ordinal),
-        };
-        let reserve_guard = verify_reserve(&tx, &self.owner_dir)?;
-        if ordinal > u64::from(scope.row_limit)
-            || request.canonical_record.len() as u64
-                > scope.byte_limit.saturating_sub(scope.used_bytes)
-        {
-            return Err("issuer scope capacity exhausted".into());
-        }
-        let source = verify_source(&tx, &scope, request)?;
-        let object_id = validate_record(&tx, peer, &active, request, &source)?;
-        let receipt = Receipt {
-            kind: request.kind,
-            receiver: peer.receiver.clone(),
-            scope: peer.scope.clone(),
-            restore_epoch: active.epoch,
-            principal: peer.principal.clone(),
-            command_id: request.command_id.clone(),
-            ordinal,
-            record_sha256: Sha256::digest(&request.canonical_record).into(),
-            policy_sha256: active
-                .policy
-                .try_into()
-                .map_err(|_| "issuer policy identity mismatch")?,
-            source: request.source.clone(),
-        };
-        let payload = serde_json::to_string(&receipt).map_err(err)?;
-        let used = (request.canonical_record.len() + payload.len()) as u64;
-        let total: u64 = tx
-            .query_row(
-                "SELECT coalesce(sum(used_bytes),0) FROM issuer_scope WHERE epoch=?1",
-                [active.epoch],
-                |r| r.get(0),
-            )
-            .map_err(err)?;
-        if used > scope.byte_limit.saturating_sub(scope.used_bytes)
-            || used > active.aggregate.saturating_sub(total)
-        {
-            return Err("issuer storage capacity exhausted".into());
-        }
-        tx.execute(
-            "INSERT INTO issuer_record VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-            params![
-                active.epoch,
-                peer.scope,
-                ordinal,
-                request.kind.tag(),
-                peer.principal,
-                request.command_id,
-                command_sha256.as_slice(),
-                receipt.record_sha256.as_slice(),
-                object_id,
-                request.canonical_record,
-                payload
-            ],
-        )
-        .map_err(issuer_write_error)?;
-        let updated = tx.execute(
-            "UPDATE issuer_scope SET frontier=?1,used_bytes=used_bytes+?2 WHERE epoch=?3 AND name=?4 AND frontier=?5",
-            params![ordinal, used, active.epoch, peer.scope, scope.frontier],
-        ).map_err(issuer_write_error)?;
-        if updated != 1 {
-            return Err("stale issuer frontier".into());
-        }
-        has_reserved_room(&tx, &self.dir, self.quota, active.reserve)?;
-        tx.commit().map_err(issuer_write_error)?;
-        drop(reserve_guard);
-        Ok(receipt)
+        let result = stage_issuance(&tx, peer, request, &self.owner_dir, &self.dir, self.quota);
+        finish_transaction(tx, result, &mut self.issuer_rollback_failed)
     }
 
     pub(crate) fn read_issued_record(
@@ -964,6 +835,7 @@ impl Ledger {
         peer: &Binding,
         request: &issuer::ReadRecord,
     ) -> Result<issuer::RecordReadback, String> {
+        self.require_canonical_connection()?;
         if self.engine.is_some()
             || self.authority != peer.receiver
             || request.receiver != peer.receiver
@@ -977,14 +849,47 @@ impl Ledger {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(err)?;
-        let active = activation(&tx)?
-            .filter(|a| a.epoch == peer.restore_epoch)
-            .ok_or("issuer request denied")?;
-        let grant = current_grant(&tx, peer)?.ok_or("issuer request denied")?;
-        if grant.binding != *peer || !grant.disclose_receipts {
-            return Err("issuer request denied".into());
-        }
-        read_record_in_transaction(&tx, peer, &active, request)
+        let result = (|| {
+            let active = activation(&tx)?
+                .filter(|a| a.epoch == peer.restore_epoch)
+                .ok_or("issuer request denied")?;
+            let grant = current_grant(&tx, peer)?.ok_or("issuer request denied")?;
+            if grant.binding != *peer || !grant.disclose_receipts {
+                return Err("issuer request denied".into());
+            }
+            read_record_in_transaction(&tx, peer, &active, request)
+        })();
+        finish_transaction(tx, result, &mut self.issuer_rollback_failed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refuse_issuer_rollback(
+        &mut self,
+    ) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let refused = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&refused);
+        self.conn
+            .authorizer(Some(move |context: AuthContext<'_>| {
+                if matches!(
+                    context.action,
+                    AuthAction::Transaction {
+                        operation: TransactionOperation::Rollback
+                    }
+                ) {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Authorization::Deny
+                } else {
+                    Authorization::Allow
+                }
+            }))
+            .unwrap();
+        refused
     }
 
     #[cfg(test)]
@@ -1022,6 +927,168 @@ struct StoredPrincipal {
     accept_review: bool,
     review_actor: Option<Vec<u8>>,
     review_team: Option<Vec<u8>>,
+}
+
+fn stage_issuance(
+    tx: &Transaction<'_>,
+    peer: &Binding,
+    request: &Request,
+    owner_dir: &std::os::fd::OwnedFd,
+    dir: &Path,
+    quota: u64,
+) -> Result<Receipt, String> {
+    let active = activation(tx)?
+        .filter(|a| a.epoch == peer.restore_epoch)
+        .ok_or("issuer request denied")?;
+    let grant = current_grant(tx, peer)?.ok_or("issuer request denied")?;
+    let scope = tx.query_row(
+        "SELECT CASE WHEN typeof(origin)='text' AND octet_length(origin) BETWEEN 1 AND 128 THEN origin END,
+         row_limit,byte_limit,frontier,used_bytes FROM issuer_scope WHERE epoch=?1 AND name=?2",
+        params![active.epoch, peer.scope],
+        |row| Ok(Scope {
+            origin: row.get(0)?, row_limit: row.get(1)?, byte_limit: row.get(2)?,
+            frontier: row.get(3)?, used_bytes: row.get(4)?,
+        }),
+    ).optional().map_err(err)?.ok_or("issuer request denied")?;
+    let decision = issuer::decide(peer, &grant, request, scope.frontier, |key| {
+        let found: Option<(Vec<u8>, u64)> = tx
+            .query_row(
+                "SELECT CASE WHEN typeof(request_sha256)='blob' AND octet_length(request_sha256)=32
+                 THEN request_sha256 END,ordinal FROM issuer_record
+             WHERE epoch=?1 AND scope=?2 AND principal=?3 AND command_id=?4",
+                params![key.restore_epoch, key.scope, key.principal, key.command_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| issuer::Error::ReceiptUnavailable)?;
+        found
+            .map(|(digest, ordinal)| {
+                Ok(Prior {
+                    request_digest: digest
+                        .try_into()
+                        .map_err(|_| issuer::Error::InconsistentReceipt)?,
+                    ordinal,
+                })
+            })
+            .transpose()
+    })
+    .map_err(issuer_error)?;
+    let (command_sha256, ordinal) = match decision {
+        Decision::Replay(prior) => {
+            let readback = read_record_in_transaction(
+                tx,
+                peer,
+                &active,
+                &issuer::ReadRecord {
+                    kind: request.kind,
+                    ordinal: prior.ordinal,
+                    receiver: peer.receiver.clone(),
+                    scope: peer.scope.clone(),
+                    restore_epoch: active.epoch,
+                    record_sha256: Sha256::digest(&request.canonical_record).into(),
+                },
+            )
+            .map_err(|_| "issuer receipt mismatch")?;
+            let receipt = readback.receipt;
+            if receipt.principal != peer.principal
+                || receipt.command_id != request.command_id
+                || receipt.source != request.source
+                || readback.canonical_record != request.canonical_record
+            {
+                return Err("issuer receipt mismatch".into());
+            }
+            return Ok(receipt);
+        }
+        Decision::Commit {
+            request_digest,
+            ordinal,
+        } => (request_digest, ordinal),
+    };
+    let reserve_guard = verify_reserve(tx, owner_dir)?;
+    if ordinal > u64::from(scope.row_limit)
+        || request.canonical_record.len() as u64 > scope.byte_limit.saturating_sub(scope.used_bytes)
+    {
+        return Err("issuer scope capacity exhausted".into());
+    }
+    let source = verify_source(tx, &scope, request)?;
+    let object_id = validate_record(tx, peer, &active, request, &source)?;
+    let receipt = Receipt {
+        kind: request.kind,
+        receiver: peer.receiver.clone(),
+        scope: peer.scope.clone(),
+        restore_epoch: active.epoch,
+        principal: peer.principal.clone(),
+        command_id: request.command_id.clone(),
+        ordinal,
+        record_sha256: Sha256::digest(&request.canonical_record).into(),
+        policy_sha256: active
+            .policy
+            .try_into()
+            .map_err(|_| "issuer policy identity mismatch")?,
+        source: request.source.clone(),
+    };
+    let payload = serde_json::to_string(&receipt).map_err(err)?;
+    let used = (request.canonical_record.len() + payload.len()) as u64;
+    let total: u64 = tx
+        .query_row(
+            "SELECT coalesce(sum(used_bytes),0) FROM issuer_scope WHERE epoch=?1",
+            [active.epoch],
+            |r| r.get(0),
+        )
+        .map_err(err)?;
+    if used > scope.byte_limit.saturating_sub(scope.used_bytes)
+        || used > active.aggregate.saturating_sub(total)
+    {
+        return Err("issuer storage capacity exhausted".into());
+    }
+    tx.execute(
+        "INSERT INTO issuer_record VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        params![
+            active.epoch,
+            peer.scope,
+            ordinal,
+            request.kind.tag(),
+            peer.principal,
+            request.command_id,
+            command_sha256.as_slice(),
+            receipt.record_sha256.as_slice(),
+            object_id,
+            request.canonical_record,
+            payload
+        ],
+    )
+    .map_err(issuer_write_error)?;
+    let updated = tx.execute(
+        "UPDATE issuer_scope SET frontier=?1,used_bytes=used_bytes+?2 WHERE epoch=?3 AND name=?4 AND frontier=?5",
+        params![ordinal, used, active.epoch, peer.scope, scope.frontier],
+    ).map_err(issuer_write_error)?;
+    if updated != 1 {
+        return Err("stale issuer frontier".into());
+    }
+    has_reserved_room(tx, dir, quota, active.reserve)?;
+    tx.execute_batch("COMMIT").map_err(issuer_write_error)?;
+    drop(reserve_guard);
+    Ok(receipt)
+}
+
+// SQLite can already have rolled back a failed statement. Otherwise finish the
+// transaction explicitly so a failed rollback cannot be discarded by Drop.
+fn finish_transaction<T>(
+    mut tx: Transaction<'_>,
+    result: Result<T, String>,
+    rollback_failed: &mut bool,
+) -> Result<T, String> {
+    if tx.is_autocommit() {
+        return result;
+    }
+    tx.set_drop_behavior(DropBehavior::Ignore);
+    if let Err(error) = tx.rollback() {
+        *rollback_failed = true;
+        return Err(format!(
+            "issuer transaction rollback failed; canonical storage requires restart: {error}"
+        ));
+    }
+    result
 }
 
 fn provision_principal(

@@ -2378,6 +2378,10 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
         other => panic!("unexpected progress: {other:?}"),
     };
     let source = proposal(1, 'f');
+    let identity = observation::decode_versioned(source.as_bytes())
+        .unwrap()
+        .identity()
+        .clone();
     let source_sha256: [u8; 32] = Sha256::digest(source.as_bytes()).into();
     let ingest = Request::Ingest {
         origin: "origin".into(),
@@ -2504,7 +2508,7 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
         matches!(submit(&address, ISSUER, third.clone()), Response::Error { error }
         if error == "issuer refused to consume canonical storage reserve")
     );
-    fs::remove_file(obstacle).unwrap();
+    fs::remove_file(&obstacle).unwrap();
     assert!(
         matches!(submit(&address, ISSUER, third), Response::EvidenceRecordIssued { receipt } if receipt.ordinal == 3)
     );
@@ -2523,6 +2527,84 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
         exchange(&address, READER, &read_revision),
         Response::Error { .. }
     ));
+    // Refuse SQLite's rollback after staging a command that exceeds the
+    // logical storage budget. Subsequent operations must not use that owner.
+    let staged = command(
+        "rollback-refused",
+        3,
+        &revision(
+            "staged before rollback",
+            BTreeSet::from([saved.record_sha256]),
+        ),
+    );
+    let file = fs::File::create(&obstacle).unwrap();
+    file.set_len(config.quota_bytes - 512 * 1024).unwrap();
+    let independent_reader = ledger.lock().unwrap().reader().unwrap();
+    let denied_rollback = ledger.lock().unwrap().refuse_issuer_rollback();
+    assert!(
+        matches!(submit(&address, ISSUER, staged.clone()), Response::Error { error }
+        if error == "issuer transaction rollback failed; canonical storage requires restart: not authorized")
+    );
+    assert_eq!(denied_rollback.load(Ordering::SeqCst), 1);
+    fs::remove_file(obstacle).unwrap();
+    for blocked in [&read_revision, &ingest] {
+        let token = if matches!(blocked, Request::Ingest { .. }) {
+            NODE
+        } else {
+            ISSUER
+        };
+        assert!(
+            matches!(exchange(&address, token, blocked), Response::Error { error }
+            if error == "canonical storage requires restart after issuer transaction failure")
+        );
+    }
+    {
+        let durable = ledger.lock().unwrap();
+        assert!(durable.replay(0, 2, 8192).is_err());
+        assert!(durable.frontiers().is_err());
+        assert!(durable.count().is_err());
+        assert!(durable.read("origin", 0, 1, 1).is_err());
+        assert!(durable.lookup("origin", &identity).is_err());
+        assert!(durable.evidence(1).is_err());
+    }
+    assert!(matches!(
+        exchange(&address, NODE, &Request::Read {
+            origin: "origin".into(), after: 0, through: 1, limit: 1,
+        }),
+        Response::Error { error }
+        if error == "canonical storage requires restart after issuer transaction failure"
+    ));
+    let committed = independent_reader.read("origin", 0, 1, 1).unwrap();
+    assert_eq!(committed.len(), 1);
+    assert_eq!(committed[0].source_id, 1);
+    assert_eq!(
+        <[u8; 32]>::from(Sha256::digest(committed[0].raw.as_bytes())),
+        source_sha256
+    );
+    drop(independent_reader);
+    stop.store(true, Ordering::SeqCst);
+    task.join().unwrap();
+    drop(ledger);
+
+    let (address, stop, ledger, task) = start_issuer(&profile);
+    assert!(
+        matches!(submit(&address, ISSUER, first.clone()), Response::EvidenceRecordIssued { receipt }
+        if receipt == saved)
+    );
+    let attempted = Request::ReadIssuedEvidenceRecord {
+        request: ReadRecord {
+            kind: RecordKind::Revision,
+            ordinal: 4,
+            receiver: authority.clone(),
+            scope: "research".into(),
+            restore_epoch: 1,
+            record_sha256: Sha256::digest(&staged.canonical_record).into(),
+        },
+    };
+    assert!(
+        matches!(exchange(&address, ISSUER, &attempted), Response::Error { error }
+        if error == "issuer record unavailable")
+    );
     let mut revoked = profile.clone();
     revoked.scopes[0].principals.clear();
     ledger

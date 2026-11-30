@@ -1051,6 +1051,7 @@ fn canonical_state<'a>(
         .try_lock_for(Duration::from_millis(500))
         .ok_or("canonical storage admission deadline")?;
     let state = ledger.lock().map_err(|_| "canonical storage unavailable")?;
+    state.require_canonical_connection()?;
     Ok(CanonicalGuard {
         state,
         _admission: admission,
