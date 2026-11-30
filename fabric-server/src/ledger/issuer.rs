@@ -788,20 +788,18 @@ impl Ledger {
                 frontier: row.get(3)?, used_bytes: row.get(4)?,
             }),
         ).optional().map_err(err)?.ok_or("issuer request denied")?;
-        let mut previous = None;
         let decision = issuer::decide(peer, &grant, request, scope.frontier, |key| {
-            let found: Option<(Vec<u8>, u64, String)> = tx
+            let found: Option<(Vec<u8>, u64)> = tx
                 .query_row(
-                    "SELECT request_sha256,ordinal,receipt FROM issuer_record
+                    "SELECT request_sha256,ordinal FROM issuer_record
                  WHERE epoch=?1 AND scope=?2 AND principal=?3 AND command_id=?4",
                     params![key.restore_epoch, key.scope, key.principal, key.command_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()
                 .map_err(|_| issuer::Error::ReceiptUnavailable)?;
             found
-                .map(|(digest, ordinal, receipt)| {
-                    previous = Some(receipt);
+                .map(|(digest, ordinal)| {
                     Ok(Prior {
                         request_digest: digest
                             .try_into()
@@ -814,20 +812,25 @@ impl Ledger {
         .map_err(issuer_error)?;
         let (command_sha256, ordinal) = match decision {
             Decision::Replay(prior) => {
-                let saved = previous.ok_or("issuer receipt unavailable")?;
-                let receipt: Receipt =
-                    serde_json::from_str(&saved).map_err(|_| "issuer receipt unavailable")?;
-                let record_sha256: [u8; 32] = Sha256::digest(&request.canonical_record).into();
-                if receipt.ordinal != prior.ordinal
-                    || receipt.receiver != peer.receiver
-                    || receipt.scope != peer.scope
-                    || receipt.restore_epoch != active.epoch
-                    || receipt.principal != peer.principal
-                    || receipt.kind != request.kind
+                let readback = read_record_in_transaction(
+                    &tx,
+                    peer,
+                    &active,
+                    &issuer::ReadRecord {
+                        kind: request.kind,
+                        ordinal: prior.ordinal,
+                        receiver: peer.receiver.clone(),
+                        scope: peer.scope.clone(),
+                        restore_epoch: active.epoch,
+                        record_sha256: Sha256::digest(&request.canonical_record).into(),
+                    },
+                )
+                .map_err(|_| "issuer receipt mismatch")?;
+                let receipt = readback.receipt;
+                if receipt.principal != peer.principal
                     || receipt.command_id != request.command_id
                     || receipt.source != request.source
-                    || receipt.record_sha256 != record_sha256
-                    || receipt.policy_sha256.as_slice() != active.policy.as_slice()
+                    || readback.canonical_record != request.canonical_record
                 {
                     return Err("issuer receipt mismatch".into());
                 }
@@ -932,6 +935,19 @@ impl Ledger {
             return Err("issuer request denied".into());
         }
         read_record_in_transaction(&tx, peer, &active, request)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_issuer_record_bytes(&mut self, receipt: &Receipt, bytes: &[u8]) {
+        assert_eq!(
+            self.conn
+                .execute(
+                    "UPDATE issuer_record SET body=?1 WHERE epoch=?2 AND scope=?3 AND ordinal=?4",
+                    params![bytes, receipt.restore_epoch, receipt.scope, receipt.ordinal],
+                )
+                .unwrap(),
+            1
+        );
     }
 
     #[cfg(test)]

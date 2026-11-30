@@ -2615,6 +2615,26 @@ fn corpus_issuer_authenticates_retained_source_and_recovers_a_committed_receipt(
         .lock()
         .unwrap()
         .replace_issuer_receipt(saved.ordinal, &saved);
+    ledger
+        .lock()
+        .unwrap()
+        .replace_issuer_record_bytes(&saved, b"damaged");
+    assert!(
+        matches!(submit(&address, ROTATED, first.clone()), Response::Error { error }
+        if error == "issuer receipt mismatch")
+    );
+    assert!(
+        matches!(exchange(&address, ROTATED, &read_revision), Response::Error { error }
+        if error == "issuer record unavailable")
+    );
+    ledger
+        .lock()
+        .unwrap()
+        .replace_issuer_record_bytes(&saved, &first.canonical_record);
+    assert!(
+        matches!(submit(&address, ROTATED, first.clone()), Response::EvidenceRecordIssued { receipt }
+        if receipt == saved)
+    );
 
     let mut relation = Relation {
         subject: saved.record_sha256,
