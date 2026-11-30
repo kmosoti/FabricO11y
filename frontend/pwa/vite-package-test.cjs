@@ -26,7 +26,9 @@ try {
   const startup = fs.readFileSync(path.join(bundle, 'app/index.html'), 'utf8');
   const gate = startup.indexOf('Stale shell');
   assert.ok(gate >= 0 && gate < startup.indexOf(`await import('/pwa/app/${js}')`));
-  assert.match(startup, /<div id="app"><\/div>/);
+  const app = startup.indexOf('<div id="app"></div>');
+  const status = startup.indexOf('<p id="shell-status"');
+  assert.ok(status >= 0 && app > status);
   assert.ok(!startup.includes('TrunkApplicationStarted'));
   fs.writeFileSync(path.join(dist, 'index.html'), entry('desktop'));
   const wrong = path.join(root, 'wrong-profile');

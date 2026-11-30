@@ -32,7 +32,7 @@ function trunkInput() {
 const {names, inputPaths} = isVite ? require('./vite-input.cjs')(dist) : trunkInput();
 const template = fs.readFileSync(path.join(__dirname,'cache-worker.js'),'utf8');
 const token = sha(JSON.stringify({version:1, input:names.map(n=>[n,sha(fs.readFileSync(inputPaths.get(n)))]), worker:sha(template)}));
-const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><title>Fabric investigation</title><link rel="stylesheet" href="${scope+names[1]}"><link rel="manifest" href="${scope}manifest.webmanifest"><link rel="apple-touch-icon" href="${scope}icon-180.png"></head><body>${isVite ? '<div id="app"></div>' : ''}<p id="shell-status" role="status">Checking public shell…</p><script type="module">
+const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><title>Fabric investigation</title><link rel="stylesheet" href="${scope+names[1]}"><link rel="manifest" href="${scope}manifest.webmanifest"><link rel="apple-touch-icon" href="${scope}icon-180.png"></head><body><p id="shell-status" role="status">Checking public shell…</p>${isVite ? '<div id="app"></div>' : ''}<script type="module">
 const status = document.getElementById('shell-status');
 try {
   const worker = navigator.serviceWorker?.controller;
@@ -49,7 +49,7 @@ try {
   const wasm = await bindings.default({module_or_path:'${scope+names[3]}'});
   window.wasmBindings = bindings;
   dispatchEvent(new CustomEvent('TrunkApplicationStarted', {detail:{wasm}}));`}
-  const showConnectivity = () => { status.textContent = navigator.onLine ? 'Browser reports online. Connection and authorization are checked when querying.' : 'Browser reports offline. The public shell is available; queries need a connection and authorization.'; };
+  const showConnectivity = () => { ${isVite ? 'status.hidden = navigator.onLine; ' : ''}status.textContent = navigator.onLine ? 'Browser reports online. Connection and authorization are checked when querying.' : 'Browser reports offline. The public shell is available; queries need a connection and authorization.'; };
   showConnectivity();
   window.addEventListener('online', showConnectivity);
   window.addEventListener('offline', showConnectivity);
