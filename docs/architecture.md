@@ -147,6 +147,48 @@ into one pending bit per subscription. Polling does not wait. After a restart
 or dropped hint, the owner resubscribes and replays canonical pages; hints are
 never evidence of custody or a substitute for reading decisions.
 
+### Scoped evidence issuance
+
+The issuer qualification profile places typed corpus and review records in the
+canonical receiver's exclusive local SQLite ledger. It accepts native TCP
+exchanges over the existing mutual handshake with a distinct credential per
+principal. Each grant binds one principal, scope, credential generation and
+operation permissions. Review attribution comes from the owner's provision.
+
+```mermaid
+flowchart LR
+    Peer["Issuer principal"] -->|Mutual handshake and typed request| Receiver["Canonical receiver"]
+    Owner["Owner provision"] -->|Scope, grants and roster versions| Receiver
+    Receiver -->|Serialized write or authorized exact read| DB["Exclusive local SQLite ledger"]
+    DB -->|Recompute digest over original bytes| Raw["Retained raw custody"]
+    DB -->|Verify allocated identity| Reserve["Raw custody reserve"]
+    DB -->|Scope ordinal and receipt| Receiver
+    Receiver -->|Checked readback| Handoff["Portable review handoff"]
+```
+
+A new command checks its expected scope frontier, resolves the original
+retained canonical source and atomically stores the typed record, next ordinal
+and receipt. The read permission authorizes exact lookups and receipt recovery.
+An authorized exact retry recovers the committed receipt before checking the
+proposed frontier. Revocation leaves committed records unchanged. A newer
+credential generation for the same stable principal can recover its earlier
+receipt when the current grant permits the command and disclosure.
+
+Owner-provisioned roster versions share the scope's ordinal sequence. An
+initial snapshot and its supplement carry distinct reporting cutoffs and
+preserve the declared population. The review handoff checks each selected
+record against the currently authorized receiver and preserves the selected
+historical decision and unresolved objections. Portable corpus and review
+projections remain standalone claims until checked against issuer custody.
+
+The qualification profile verifies a physically allocated sidecar before new
+issuance. A staged native raw transaction can spend the reserve if ordinary
+available capacity falls below the observed commit floor. Exact receipt
+recovery and readback remain available after reserve loss when SQLite remains
+readable. New issuance requires the original reserve identity. Production
+startup remains issuer-disabled while pressure, rollback and recovery bounds
+are qualified.
+
 The independent `fabric-colloquium` crate projects bounded contribution and
 proposal state without I/O or runtime dependencies. Its distinct actor,
 principal and team IDs are attribution claims, not authenticated authority.
