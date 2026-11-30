@@ -709,3 +709,14 @@ type = "decision"
 date = 2026-11-30
 added_by = "agent"
 human_ratified = false
+
+[[records]]
+id = "D-0410"
+source_path = "knowledge/decisions/D-0410-read-only-retention-preview.md"
+title = "Read-only retention preview"
+type = "decision"
+status = "proposed"
+date = 2026-11-30
+added_by = "agent"
+human_ratified = false
+related = ["D-0257"]

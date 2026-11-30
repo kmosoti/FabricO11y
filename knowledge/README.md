@@ -84,6 +84,7 @@ TOML-native records without changing that cohort or its count.
 | [D-0250 · Bound lineage and attribute process identity](decisions/D-0250-lineage-attribution.md) | `agent` | `false` | Independent bounded lineage directions and process identity attribution |
 | [D-0251 · Bounded MCP status scheduling](decisions/D-0251-bounded-mcp-status.md) | `agent` | `false` | Queues short status calls with a shared queue and transport deadline, and reserves independent cancellation capacity |
 | [D-0257 · Bounded reservation for staged Parquet compaction](decisions/D-0257-staged-compaction-reservation.md) | `agent` | `false` | Typed allocation refusal defers quota eviction for the current maintenance pass |
+| [D-0410 · Read-only retention preview](decisions/D-0410-read-only-retention-preview.md) | `agent` | `false` | Check complete partition identity and protection under the maintenance lock before presenting an advisory candidate |
 | [D-0399 · Fixed-barrier exact receipt batches](decisions/D-0399-bounded-receipt-batch.md) | `agent` | `false` | Bounded scoped receipts with one manifest inspection and independent outcomes |
 | [D-0401 · Receiver-owned evidence issuance](decisions/D-0401-receiver-owned-evidence-issuance.md) | `agent` | `false` | Transactional grants, exact retained evidence, scoped replay and raw-custody reservation |
 | [D-0400 · Caller-bound corpus dependency diff CLI](decisions/D-0400-corpus-diff-cli.md) | `agent` | `false` | Explicit portable files, expected SHA-256 values, typed selected dependencies, and JSON differential outcome |

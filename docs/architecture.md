@@ -290,6 +290,15 @@ The bounded `fabric-core::retention` pressure planner evaluates caller-supplied
 snapshots and returns a plan; it does not verify archive evidence, reserve space,
 or perform eviction or other I/O.
 
+The opt-in `fabric-store::retention_preview` adapter uses an existing shared
+maintenance lock to inspect a bounded set of caller-classified local
+partitions. Each candidate must account for every visible file and match its
+expected length and SHA-256. A protected file, active dependency, missing
+mapping, or pending publication excludes the entire partition. The preview
+returns a candidate for consideration or reports backpressure under the
+caller's pressure budget. Archive authority and the mapping from protected
+evidence identities to partitions require their own policy.
+
 ### Pure alert lifecycle
 
 `fabric-alert` is a Sans-I/O, single-instance threshold reducer with a
