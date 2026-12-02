@@ -387,6 +387,11 @@ fn release_workflow_and_deb_packaging_enforce_glibc_slsa_and_pins() {
     assert!(web_job.contains("frontend/pwa/vite-input.cjs"));
     assert!(web_job.contains("frontend/evidence-desk/test/browser-smoke.cjs \"$inspect/assets\""));
     assert!(web_job.contains("renderer:\"SolidJS\""));
+    let (web_archive, pwa_archive) = web_job
+        .split_once("- name: Build and inspect the separate optional PWA archive")
+        .unwrap();
+    assert!(web_archive.contains("--arg rust \"$product_rust\""));
+    assert!(pwa_archive.contains("--arg rust \"$FABRIC_PRODUCT_RUST\""));
     assert!(!web_job.contains("frontend/fabric-ui-dom"));
     assert!(!web_job.contains("trunk build"));
     assert!(
