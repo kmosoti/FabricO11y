@@ -268,6 +268,24 @@ fn fixture_child() {
 #[ignore = "requires distinct disposable source and archive volumes"]
 fn protected_eviction_exact_restore_and_idempotent_gap() {
     let fixture = Fixture::new();
+    for shared_volume in [
+        fixture.source.path().parent(),
+        fixture.archive.path().parent(),
+    ] {
+        let other_control = tempfile::Builder::new()
+            .prefix("aliased-control-")
+            .tempdir_in(shared_volume.unwrap())
+            .unwrap();
+        fs::set_permissions(other_control.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(
+            Roots::open(
+                fixture.source.path(),
+                other_control.path(),
+                fixture.archive.path()
+            ),
+            Err(Refusal::Fixture),
+        ));
+    }
     assert_eq!(fixture.execute(), Err(Refusal::Restore));
     fixture.assert_source();
     fixture.restore();
@@ -306,6 +324,9 @@ fn hold_mapping_archive_and_audit_refusals_preserve_the_source() {
     fixture.assert_source();
 
     fixture.set_mapping(&fixture.mapping);
+    let archive_gate = exclusive(&roots.archive, "owner.lock", Refusal::Archive).unwrap();
+    assert_eq!(fixture.execute(), Err(Refusal::Archive));
+    drop(archive_gate);
     let side = fixture.source_file.with_file_name("part-extra.parquet");
     fs::write(&side, b"unmapped fixture evidence").unwrap();
     assert_eq!(fixture.execute(), Err(Refusal::Mapping));

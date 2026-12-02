@@ -154,11 +154,15 @@ impl Roots {
             crate::validate_non_tmp_path_on_disk(archive).map_err(|_| Refusal::Fixture)?;
         let control =
             crate::validate_non_tmp_path_on_disk(control).map_err(|_| Refusal::Fixture)?;
+        let source_dev = identity(&source_dir, Refusal::Fixture)?.dev;
+        let control_dev = identity(&control_dir, Refusal::Fixture)?.dev;
+        let archive_dev = identity(&archive_dir, Refusal::Fixture)?.dev;
         if [&source, &control, &archive]
             .iter()
             .any(|root| !root.starts_with("/data/tmp"))
-            || identity(&source_dir, Refusal::Fixture)?.dev
-                == identity(&archive_dir, Refusal::Fixture)?.dev
+            || source_dev == control_dev
+            || source_dev == archive_dev
+            || control_dev == archive_dev
             || [
                 (&source, &control),
                 (&source, &archive),
