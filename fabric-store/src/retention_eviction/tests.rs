@@ -213,11 +213,12 @@ fn publish_archive(archive: &File, manifest: &[u8], artifact: &[u8]) -> Identity
                 &object,
                 name,
                 OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC,
-                Mode::RUSR,
+                Mode::RUSR | Mode::WUSR,
             )
             .unwrap(),
         );
         file.write_all(bytes).unwrap();
+        rustix::fs::fchmod(&file, Mode::RUSR).unwrap();
         file.sync_all().unwrap();
     }
     object.sync_all().unwrap();
