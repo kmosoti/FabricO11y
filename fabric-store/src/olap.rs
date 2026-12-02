@@ -1826,6 +1826,20 @@ pub(crate) fn read_retention_snapshot(layout: &StorageLayout) -> Result<Retentio
     })
 }
 
+#[cfg(test)]
+pub(crate) fn retention_publication_pending(
+    layout: &StorageLayout,
+    _maintenance: &MaintenanceLockGuard,
+    domain: &str,
+    day: NaiveDate,
+) -> Result<bool, String> {
+    let data_fd = open_anchor_data_dir(layout)?;
+    let state_fd = open_child_dir_nofollow(&data_fd, "state", "state dir")?
+        .ok_or("missing retention state directory")?;
+    let pending = read_uncommitted_refs_on_fd(&state_fd, &layout.state_dir())?;
+    Ok(pending.contains_key(&(domain.to_owned(), day)))
+}
+
 type UncommittedRefMap = BTreeMap<(String, NaiveDate), BTreeSet<PersistedUncommittedFile>>;
 
 fn open_state_dir_fd_for_write(layout: &StorageLayout) -> Result<(PathBuf, File), String> {

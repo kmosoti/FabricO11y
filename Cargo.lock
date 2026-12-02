@@ -1598,6 +1598,7 @@ dependencies = [
  "admission-kernel",
  "arrow",
  "chrono",
+ "fabric",
  "fabric-core",
  "fabric-corpus",
  "fabric-graph",
