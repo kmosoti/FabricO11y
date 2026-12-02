@@ -11,6 +11,8 @@ pub mod olap;
 pub mod parquet_guard;
 pub mod paths;
 pub mod restored_evidence;
+#[cfg(test)]
+mod retention_eviction;
 pub mod retention_preview;
 pub mod ring;
 pub mod worker_capture;

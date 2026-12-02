@@ -720,3 +720,14 @@ date = 2026-11-30
 added_by = "agent"
 human_ratified = false
 related = ["D-0257"]
+
+[[records]]
+id = "D-0411"
+source_path = "knowledge/decisions/D-0411-protected-retention-fixture.md"
+title = "Protected Retention Fixture"
+type = "decision"
+status = "proposed"
+date = 2026-12-02
+added_by = "agent"
+human_ratified = false
+related = ["D-0410"]

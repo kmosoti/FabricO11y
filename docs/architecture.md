@@ -299,6 +299,26 @@ returns a candidate for consideration or reports backpressure under the
 caller's pressure budget. Archive authority and the mapping from protected
 evidence identities to partitions require their own policy.
 
+### Protected Retention Fixture
+
+A test-only executor handles one sealed partition with a single exact artifact
+up to 16 MiB. The controller maps its full physical identity and supplies the
+active holds for that generation. The fixture archive retains an immutable
+version on a distinct disposable filesystem. A separate process restores that
+version with the current authority, manifest and artifact digests.
+
+The executor holds the controller and archive owner locks, then takes the
+source maintenance lock. It checks the current mapping, holds, source bytes,
+pending publications and archive readback. Before unlink, it syncs the complete
+pending audit record. After syncing the source directory, it publishes that
+record as one structured gap. Recovery with the original source still present
+requires current authorization. Recovery with a confirmed absence can publish
+the earlier gap while a new hold is active.
+
+The [retention decision](../knowledge/decisions/D-0411-protected-retention-fixture.md)
+describes the recovery obligations and their TLA+ model. The fixture has no
+production entrypoint.
+
 ### Pure alert lifecycle
 
 `fabric-alert` is a Sans-I/O, single-instance threshold reducer with a
