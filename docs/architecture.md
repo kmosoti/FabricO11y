@@ -495,9 +495,11 @@ layout is present. Mobile behavior remains unqualified.
 M1 targets a shared SolidJS and Tailwind CSS Evidence desk for web, PWA and
 Tauri desktop. TypeScript views consume the Rust reducer through Wasm. The
 browser uses the existing gateway. The desktop adapter invokes a scoped Rust
-command with credentials held on the native side. The following diagram shows
-the intended packaging and authority boundaries. The current browser preflight
-continues to exercise the Leptos renderer during migration.
+command with credentials held on the native side. Develop release preflight
+builds SolidJS web and PWA archives and runs browser smoke against the extracted
+web archive. The optional frontend checks also exercise the legacy Leptos
+browser renderer through Trunk. The following diagram shows the packaging and
+authority boundaries.
 
 ```mermaid
 flowchart LR
