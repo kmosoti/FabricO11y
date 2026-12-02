@@ -1259,6 +1259,59 @@ mod tests {
         }
     }
     #[test]
+    fn cursor_errors_are_fixed_and_snapshot_bound() {
+        let engine = local_builder();
+        for token in ["zz.00", "é.00", "00.zz", "00.é"] {
+            assert_eq!(
+                engine.decode_cursor(token).err().as_deref(),
+                Some("invalid engine hex")
+            );
+        }
+        assert_eq!(
+            engine.decode_cursor("invalid").err().as_deref(),
+            Some("invalid engine cursor")
+        );
+        assert_eq!(
+            engine.decode_cursor("00.00").err().as_deref(),
+            Some("invalid engine cursor signature")
+        );
+        let mut request = QueryRequest {
+            version: API_VERSION,
+            query_id: "cursor-check".into(),
+            authority: Some("auth".into()),
+            scope: vec!["alpha".into()],
+            snapshot: BTreeMap::from([("alpha".into(), 1)]),
+            filter: Filter {
+                start_ns: Some(0),
+                end_ns: Some(2_000_000_000),
+                ..Filter::default()
+            },
+            operation: Operation::Activity {
+                bucket_ns: 1_000_000_000,
+            },
+            budgets: Budgets::default(),
+            cursor: None,
+        };
+        let cursor = Cursor {
+            identity: identity(&request).unwrap(),
+            snapshot: request.snapshot.clone(),
+            offset: 0,
+            after: None,
+            expires: now() + 60,
+        };
+        let token = engine.encode_cursor(&cursor).unwrap();
+        assert!(engine.decode_cursor(&token).is_ok());
+        request.cursor = Some(token);
+        request.snapshot.insert("alpha".into(), 2);
+        assert_eq!(
+            engine
+                .resolve(request, &BTreeMap::from([("alpha".into(), 2)]))
+                .err()
+                .as_deref(),
+            Some("cursor snapshot mismatch")
+        );
+    }
+    #[test]
     fn native_insert_chunks_fit_actual_form_and_preserve_exact_payloads() {
         let engine = local_builder();
         assert!(engine.insert_statements(&[]).unwrap().is_empty());
