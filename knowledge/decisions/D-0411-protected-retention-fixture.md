@@ -1,6 +1,6 @@
 # D-0411 · Protected Retention Fixture
 
-The disposable source and archive have separate filesystem identities. The
+The disposable source, archive, and control directories use separate filesystems. The
 controller's complete singleton mapping binds the source and partition inodes,
 the original file identity, and the immutable archive version and digests. A
 fresh process restores exact bytes to a private scratch directory and records the
