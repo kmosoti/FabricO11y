@@ -157,14 +157,24 @@ impl Fixture {
 
     fn restore(&self) {
         assert!(self.worker("restore").success());
+        self.assert_restored(self.mapping.generation);
+    }
+
+    fn assert_restored(&self, generation: u64) {
         let restored: Restored = read_record(&self.roots().control, RESTORE, Refusal::Restore)
             .unwrap()
             .unwrap();
-        assert_eq!(restored.generation, self.mapping.generation);
-        assert_eq!(&restored.binding, self.mapping.binding.as_ref().unwrap());
+        assert_eq!(restored.generation, generation);
+        let binding = self.mapping.binding.as_ref().unwrap();
+        assert_eq!(&restored.binding, binding);
         let mut files = fs::read_dir(self.control.path().join("scratch")).unwrap();
         let restored_file = files.next().unwrap().unwrap().path();
-        assert_eq!(fs::read(restored_file).unwrap(), self.original);
+        assert_exact_private_file(
+            &restored_file,
+            &self.original,
+            binding.artifact_digest,
+            0o600,
+        );
         assert!(files.next().is_none());
     }
 
@@ -187,6 +197,17 @@ impl Fixture {
         assert!(!self.control.path().join(INTENT).exists());
         assert_eq!(fs::read(&self.archive_file).unwrap(), self.original);
     }
+}
+
+fn assert_exact_private_file(path: &Path, original: &[u8], expected_digest: [u8; 32], mode: u32) {
+    let meta = fs::symlink_metadata(path).unwrap();
+    assert!(meta.is_file());
+    assert_eq!(meta.uid(), rustix::process::getuid().as_raw());
+    assert_eq!(meta.mode() & 0o777, mode);
+    assert_eq!(meta.nlink(), 1);
+    let bytes = fs::read(path).unwrap();
+    assert_eq!(bytes, original);
+    assert_eq!(digest(&bytes), expected_digest);
 }
 
 fn replace_mapping(control: &File, mapping: &Mapping) {
@@ -336,6 +357,7 @@ fn hold_mapping_archive_and_audit_refusals_preserve_the_source() {
     fixture.set_mapping(&mapping);
     assert_eq!(fixture.execute(), Err(Refusal::Restore));
     assert!(fixture.worker("restore").success());
+    fixture.assert_restored(mapping.generation);
     let archive_gate = exclusive(&roots.archive, "owner.lock", Refusal::Archive).unwrap();
     assert_eq!(fixture.execute(), Err(Refusal::Archive));
     drop(archive_gate);
@@ -345,14 +367,57 @@ fn hold_mapping_archive_and_audit_refusals_preserve_the_source() {
     fixture.assert_source();
     fs::remove_file(side).unwrap();
 
-    let archive_moved = fixture.archive_file.with_extension("hidden");
-    fs::rename(&fixture.archive_file, &archive_moved).unwrap();
+    // Exercise owner-side faults only in the disposable archive. Rootless
+    // ext4 rejects renaming a read-only inode even in a writable owner
+    // directory. Enable owner write only while altering the fixture.
+    let archive_owner = || exclusive(&roots.archive, "owner.lock", Refusal::Archive).unwrap();
+    let owner = archive_owner();
+    let object = open_child_dir_nofollow(&roots.archive, "retained-v1", "fixture archive version")
+        .unwrap()
+        .unwrap();
+    let object_meta = object.metadata().unwrap();
+    assert_eq!(object_meta.uid(), rustix::process::getuid().as_raw());
+    assert_eq!(object_meta.mode() & 0o777, 0o700);
+    let expected_digest = mapping.binding.as_ref().unwrap().artifact_digest;
+    assert_exact_private_file(
+        &fixture.archive_file,
+        &fixture.original,
+        expected_digest,
+        0o400,
+    );
+    let artifact = open_file(&object, "artifact.parquet", Refusal::Archive).unwrap();
+    let allow_write = || rustix::fs::fchmod(&artifact, Mode::RUSR | Mode::WUSR).unwrap();
+    let seal = || {
+        rustix::fs::fchmod(&artifact, Mode::RUSR).unwrap();
+        artifact.sync_all().unwrap();
+        object.sync_all().unwrap();
+    };
+    allow_write();
+    rustix::fs::renameat(&object, "artifact.parquet", &object, "artifact.hidden").unwrap();
+    drop(owner);
     assert_eq!(fixture.execute(), Err(Refusal::Archive));
-    fs::write(&fixture.archive_file, vec![0; fixture.original.len()]).unwrap();
-    assert_eq!(fixture.execute(), Err(Refusal::Archive));
-    fs::remove_file(&fixture.archive_file).unwrap();
-    fs::rename(archive_moved, &fixture.archive_file).unwrap();
     fixture.assert_source();
+
+    let owner = archive_owner();
+    rustix::fs::renameat(&object, "artifact.hidden", &object, "artifact.parquet").unwrap();
+    fs::write(&fixture.archive_file, vec![0; fixture.original.len()]).unwrap();
+    seal();
+    drop(owner);
+    assert_eq!(fixture.execute(), Err(Refusal::Archive));
+    fixture.assert_source();
+
+    let owner = archive_owner();
+    allow_write();
+    fs::write(&fixture.archive_file, &fixture.original).unwrap();
+    seal();
+    assert_exact_private_file(
+        &fixture.archive_file,
+        &fixture.original,
+        expected_digest,
+        0o400,
+    );
+    fixture.assert_restored(mapping.generation);
+    drop(owner);
 
     fs::create_dir(fixture.control.path().join(".new-record")).unwrap();
     assert_eq!(fixture.execute(), Err(Refusal::Reserve));
@@ -414,6 +479,7 @@ fn process_death_before_and_after_unlink_recovers_without_duplicate_audit() {
             assert_eq!(fixture.execute(), Err(Refusal::Restore));
             fixture.assert_source();
             assert!(fixture.worker("restore").success());
+            fixture.assert_restored(mapping.generation);
         }
         assert!(fixture.worker("recover").success());
         let audit = fixture.execute().unwrap();
