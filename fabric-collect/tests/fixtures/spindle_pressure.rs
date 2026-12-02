@@ -258,8 +258,16 @@ fn hot_eviction_preserves_spindle_and_durable_projection() {
             id
         );
     };
-    let raw =
-        || transport::read_raw(&spindle_sock, 0, Instant::now() + Duration::from_secs(2)).unwrap();
+    let raw = || {
+        transport::read_raw_for_origin_batch(
+            &spindle_sock,
+            &origin,
+            0,
+            4,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .expect("read immediate original-byte page from the same Spindle origin")
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
