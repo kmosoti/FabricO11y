@@ -57,13 +57,17 @@ distinct.
 
 ## Responsive and accessible behavior
 
-Use semantic design roles and component states to organize future visual
-tokens. Keep content reflow, keyboard operation, visible focus, reduced motion,
-high contrast and non-color state cues in the component contract. Long IDs,
-prose and numerical evidence need readable wrapping and explicit density
-controls. Native browser layout remains responsible for responsive flow.
+The Evidence desk's [palette](../frontend/evidence-desk/tokens/palette.json)
+maps named sRGB colors to semantic roles and then to component roles. Run
+`cargo xtask desk-tokens generate` after editing the palette. The workspace
+check verifies the generated CSS and the small renderer color contract, and
+checks contrast for the text, control borders and focus indicators listed by
+the generator. The forced-colors stylesheet uses browser system colors.
 
-This contract leaves palette, typography, token values and
-WCAG conformance open for human review and rendered qualification. The optional
-frontend boundary and its dependency requirements are described in the
+Keep content reflow, keyboard operation, visible focus, reduced motion, high
+contrast and non-color state cues in the component contract. Long IDs, prose
+and numerical evidence need readable wrapping and explicit density controls.
+Native browser layout remains responsible for responsive flow. WCAG conformance
+requires rendered and manual checks across the supported workflows. The
+optional frontend boundary and its dependency requirements are described in the
 [architecture](architecture.md#optional-frontend-boundary).
