@@ -1109,8 +1109,8 @@ impl Projection {
     }
     fn decode_cursor(&self, s: &str) -> Result<Cursor> {
         let (payload, signature) = s.split_once('.').ok_or("invalid cursor")?;
-        let bytes = unhex(payload)?;
-        let signature = unhex(signature)?;
+        let bytes = unhex(payload).map_err(|_| "invalid cursor encoding")?;
+        let signature = unhex(signature).map_err(|_| "invalid cursor encoding")?;
         let mut mac = Hmac::<Sha256>::new_from_slice(&self.manifest.cursor_key).map_err(err)?;
         mac.update(&bytes);
         mac.verify_slice(&signature)
