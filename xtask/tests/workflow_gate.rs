@@ -382,6 +382,13 @@ fn release_workflow_and_deb_packaging_enforce_glibc_slsa_and_pins() {
     assert!(web_job.lines().all(|line| {
         !line.starts_with("    environment:") && !line.starts_with("    permissions:")
     }));
+    assert!(web_job.contains("frontend/evidence-desk/build-wasm.sh"));
+    assert!(web_job.contains("frontend/evidence-desk/package-lock.json"));
+    assert!(web_job.contains("frontend/pwa/vite-input.cjs"));
+    assert!(web_job.contains("frontend/evidence-desk/test/browser-smoke.cjs \"$inspect/assets\""));
+    assert!(web_job.contains("renderer:\"SolidJS\""));
+    assert!(!web_job.contains("frontend/fabric-ui-dom"));
+    assert!(!web_job.contains("trunk build"));
     assert!(
         bundle_job.lines().any(|line| {
             line == "    needs: [package-source, fedora-rpm, debian-deb-and-tarball]"
