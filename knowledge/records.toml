@@ -649,6 +649,19 @@ human_ratified = false
 related = ["D-0192", "D-0305", "D-0312"]
 
 [[records]]
+id = "D-0412"
+source_path = "knowledge/decisions/D-0412-evidence-desk-composition.md"
+title = "Evidence desk composition"
+type = "decision"
+status = "accepted"
+date = 2026-12-02
+added_by = "agent"
+human_ratified = true
+ratified_by = "kmosoti"
+ratified_on = 2026-12-02
+related = ["D-0306", "D-0312"]
+
+[[records]]
 id = "D-0307"
 source_path = "knowledge/decisions/D-0307-opt-in-public-shell.md"
 title = "Opt-in public PWA shell"
