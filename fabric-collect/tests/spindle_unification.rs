@@ -2151,3 +2151,6 @@ fn live_cursor_precedes_projected_frontier_after_canonical_ack() {
     let _ = collector.0.wait();
     stack.shutdown_and_assert();
 }
+
+#[path = "fixtures/spindle_pressure.rs"]
+mod pressure_fixture;
