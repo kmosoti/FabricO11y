@@ -1,8 +1,9 @@
 @import "tailwindcss";
+@import "./palette.generated.css";
 :root {
   font-family: system-ui, sans-serif;
-  color: #203536;
-  background: #f3f5f1;
+  color: var(--desk-text);
+  background: var(--desk-canvas);
   font-size: 16px;
 }
 * {
@@ -12,12 +13,12 @@ body {
   margin: 0;
 }
 header {
-  background: #173c3d;
-  color: white;
+  background: var(--desk-header);
+  color: var(--desk-header-text);
   padding: 1rem 2rem;
 }
 .slash {
-  color: #96b9b2;
+  color: var(--desk-header-separator);
   margin: 0 0.8rem;
 }
 main {
@@ -51,14 +52,14 @@ h3 {
   margin: 1rem 0;
 }
 .muted {
-  color: #536d6a;
+  color: var(--desk-muted);
   font-size: 0.9rem;
 }
 .chip,
 .badge {
   font-size: 0.75rem;
-  background: #e1ece7;
-  color: #245c55;
+  background: var(--desk-selection);
+  color: var(--desk-chip-text);
   padding: 0.3rem 0.55rem;
   border-radius: 2px;
 }
@@ -75,11 +76,11 @@ h3 {
 }
 .summary,
 .coverage {
-  border-left: 1px solid #c9d5cf;
+  border-left: 1px solid var(--desk-divider);
   padding-left: 1.5rem;
 }
 .coverage {
-  border-top: 3px solid #63928a;
+  border-top: 3px solid var(--desk-coverage-rule);
   padding-top: 1rem;
 }
 form {
@@ -95,26 +96,26 @@ label {
 input {
   width: 100%;
   min-width: 0;
-  background: white;
-  border: 1px solid #879e99;
+  background: var(--desk-input);
+  border: 1px solid var(--desk-control-border);
   padding: 0.65rem;
   font-weight: 400;
 }
 button {
-  border: 1px solid #879e99;
+  border: 1px solid var(--desk-control-border);
   border-radius: 2px;
-  background: white;
-  color: #193c3b;
+  background: var(--desk-input);
+  color: var(--desk-button-text);
   padding: 0.65rem 0.8rem;
   text-align: left;
   cursor: pointer;
 }
 button:hover {
-  background: #e4efea;
+  background: var(--desk-button-hover);
 }
 button:focus-visible,
 input:focus-visible {
-  outline: 3px solid #147b6d;
+  outline: 3px solid var(--desk-focus);
   outline-offset: 2px;
 }
 button:disabled {
@@ -122,20 +123,20 @@ button:disabled {
   cursor: default;
 }
 form button {
-  background: #194d48;
-  color: white;
-  border-color: #194d48;
+  background: var(--desk-action);
+  color: var(--desk-action-text);
+  border-color: var(--desk-action);
   text-align: center;
 }
 form button:hover {
-  background: #123c38;
+  background: var(--desk-action-hover);
 }
 .section-title {
   margin-top: 1.4rem;
 }
 .section-title span {
   font-size: 0.8rem;
-  color: #536d6a;
+  color: var(--desk-muted);
 }
 .ledger {
   list-style: none;
@@ -147,24 +148,24 @@ form button:hover {
   gap: 0.4rem;
   width: 100%;
   border: 0;
-  border-top: 1px solid #c9d5cf;
+  border-top: 1px solid var(--desk-divider);
   background: transparent;
   border-radius: 0;
   overflow-wrap: anywhere;
 }
 .row span {
   font-size: 0.85rem;
-  color: #536d6a;
+  color: var(--desk-muted);
 }
 .row:hover {
-  background: #e1ece7;
+  background: var(--desk-selection);
 }
 .summary .section-title {
   margin-top: 0;
 }
 .status {
   min-height: 1.5em;
-  color: #536d6a;
+  color: var(--desk-muted);
 }
 .key,
 dd,
@@ -184,7 +185,7 @@ dd {
   margin: 0;
 }
 .coverage-page {
-  border-bottom: 1px solid #c9d5cf;
+  border-bottom: 1px solid var(--desk-divider);
   padding-bottom: 0.5rem;
 }
 .coverage-page h3 {
@@ -210,19 +211,19 @@ code {
   .coverage {
     border-left: 0;
     padding-left: 0;
-    border-top: 1px solid #c9d5cf;
+    border-top: 1px solid var(--desk-divider);
     padding-top: 1.25rem;
   }
   .coverage {
-    border-top: 3px solid #63928a;
+    border-top: 3px solid var(--desk-coverage-rule);
   }
   .intro h1 {
     font-size: 1.5rem;
   }
 }
 .row[aria-current="true"] {
-  background: #e1ece7;
-  border-left: 4px solid #246e62;
+  background: var(--desk-selection);
+  border-left: 4px solid var(--desk-selected-mark);
 }
 @media (forced-colors: active) {
   button,
