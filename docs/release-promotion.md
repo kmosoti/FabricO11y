@@ -34,11 +34,14 @@ necessary. Keep the main review, required checks and deployment gate active.
    `develop` or a feature branch, select `preflight`. Preflight builds and
    uploads the Fedora RPM, Debian package and glibc-baseline tarball with read
    access. A `develop` preflight also uploads separate static browser and PWA
-   archives built from the pinned release optimizer's output. Each has its own
-   checksum and source metadata, and includes the project license. They do not
-   include a gateway, service or holder authentication. Browser lifecycle,
-   mobile and authenticated deployment qualification are separate; dependency
-   license and advisory review remain necessary before publication.
+   archives for the SolidJS Evidence desk with the optimized Rust/Wasm reducer.
+   The browser smoke loads the extracted web archive. The PWA assembly verifies
+   its input against those same web assets. Each archive includes checksums,
+   source and lockfile metadata, and the project license. These archives carry
+   public assets. Deploy the gateway, service and holder authentication
+   separately. Browser lifecycle, mobile and authenticated deployment have
+   their own qualification steps. Review dependency licenses and advisories
+   before publication.
    The qualification run also uploads the
    combined bundle, records its source tree and hashes, and attests the bytes.
 3. After qualification succeeds, download and inspect `release-bundle`. Record
