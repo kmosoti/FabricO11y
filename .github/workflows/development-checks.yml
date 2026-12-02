@@ -89,6 +89,9 @@ jobs:
         with:
           path: /github/home/.local/share/fabrico11y/proof-tools
           key: native-fedora44-d68cae91-${{ runner.arch }}-${{ hashFiles('.github/scripts/install-verification-tools.sh', '.github/scripts/install-toolchain.sh', 'verification/aeneas.opam.lock', 'rust-toolchain.toml') }}
+      - name: Discard incomplete verification tool restores
+        if: steps.proof-tools-cache.outputs.cache-hit != 'true'
+        run: rm -rf -- /github/home/.local/share/fabrico11y/proof-tools
       - name: Install pinned native verification tools
         run: sh .github/scripts/install-verification-tools.sh
       - uses: ./.github/actions/restore-ci-cache

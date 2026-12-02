@@ -120,7 +120,12 @@ fn main_human_gate_and_ci_workflows_enforce_promotion_invariants() {
         );
     }
     assert!(dev.contains("/github/home/.local/share/fabrico11y/proof-tools"));
-    assert!(dev.contains("steps.proof-tools-cache.outputs.cache-hit != 'true'"));
+    let (_, after_restore) = dev.split_once("id: proof-tools-cache").unwrap();
+    let (before_install, _) = after_restore
+        .split_once("- name: Install pinned native verification tools")
+        .unwrap();
+    assert!(before_install.contains("if: steps.proof-tools-cache.outputs.cache-hit != 'true'"));
+    assert!(before_install.contains("rm -rf -- /github/home/.local/share/fabrico11y/proof-tools"));
     for tool_bundle in ["schema-tools", "engine-tools", "proof-tools"] {
         assert!(!restore.contains(&format!("/fabrico11y/{tool_bundle}")));
         assert!(!save.contains(&format!("/fabrico11y/{tool_bundle}")));
