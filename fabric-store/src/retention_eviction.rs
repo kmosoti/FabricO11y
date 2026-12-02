@@ -49,7 +49,7 @@ struct Binding {
     source: Identity,
     origin: String,
     domain: String,
-    day: NaiveDate,
+    day: String,
     partition: Identity,
     name: String,
     file: Identity,
@@ -69,6 +69,7 @@ impl Binding {
             && self.bytes > 0
             && self.bytes <= MAX_ARTIFACT_BYTES as u64
             && validate_olap_domain(&self.domain).is_ok()
+            && self.partition_day().is_ok()
             && self.name.starts_with("part-")
             && self.name.ends_with(".parquet")
             && self.name.len() <= 255
@@ -79,6 +80,14 @@ impl Binding {
                 .version
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    }
+
+    fn partition_day(&self) -> Result<NaiveDate, Refusal> {
+        let day: NaiveDate = self.day.parse().map_err(|_| Refusal::Mapping)?;
+        if day.to_string() != self.day {
+            return Err(Refusal::Mapping);
+        }
+        Ok(day)
     }
 
     fn archive_expectation(&self) -> ExpectedRestore {
@@ -223,10 +232,13 @@ impl Roots {
         if identity(&source, Refusal::SourceChanged)? != binding.source {
             return Err(Refusal::SourceChanged);
         }
-        let directory =
-            open_olap_partition_dir_nofollow(&self.layout, &binding.domain, binding.day)
-                .map_err(|_| Refusal::SourceChanged)?
-                .ok_or(Refusal::SourceChanged)?;
+        let directory = open_olap_partition_dir_nofollow(
+            &self.layout,
+            &binding.domain,
+            binding.partition_day()?,
+        )
+        .map_err(|_| Refusal::SourceChanged)?
+        .ok_or(Refusal::SourceChanged)?;
         if identity(&directory, Refusal::SourceChanged)? != binding.partition {
             return Err(Refusal::SourceChanged);
         }
@@ -401,8 +413,13 @@ fn authorize(
     if mapping.held != Some(false) {
         return Err(Refusal::Hold);
     }
-    if retention_publication_pending(layout, maintenance, &binding.domain, binding.day)
-        .map_err(|_| Refusal::PendingPublication)?
+    if retention_publication_pending(
+        layout,
+        maintenance,
+        &binding.domain,
+        binding.partition_day()?,
+    )
+    .map_err(|_| Refusal::PendingPublication)?
     {
         return Err(Refusal::PendingPublication);
     }

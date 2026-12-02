@@ -98,7 +98,7 @@ impl Fixture {
                 source: source_identity(source.path()),
                 origin: manifest.origin,
                 domain: "metrics".into(),
-                day,
+                day: day.to_string(),
                 partition: source_identity(file.parent().unwrap()),
                 name: file.file_name().unwrap().to_str().unwrap().to_owned(),
                 file: source_identity(&file),
@@ -354,7 +354,10 @@ fn changed_inode_bytes_and_unconfirmed_source_prevent_unlink() {
     let fixture = Fixture::new();
     fixture.restore();
     let binding = fixture.mapping.binding.as_ref().unwrap();
-    let pending = std::collections::BTreeSet::from([(binding.domain.as_str(), binding.day)]);
+    let pending = std::collections::BTreeSet::from([(
+        binding.domain.as_str(),
+        binding.partition_day().unwrap(),
+    )]);
     crate::save_uncommitted_partitions(&fixture.roots().layout, &pending).unwrap();
     assert_eq!(fixture.execute(), Err(Refusal::PendingPublication));
     fixture.assert_source();
