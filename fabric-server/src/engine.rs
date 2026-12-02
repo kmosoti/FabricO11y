@@ -198,6 +198,7 @@ impl Greptime {
             };
             self.prefix_state(
                 &request,
+                expected_prefix_count(&request)?,
                 Instant::now() + Duration::from_secs(5),
                 &AtomicBool::new(false),
             )?;
@@ -553,6 +554,7 @@ impl Greptime {
     fn prefix_state(
         &self,
         request: &QueryRequest,
+        expected: u128,
         deadline: Instant,
         cancel: &AtomicBool,
     ) -> Result<(String, u64, u64), String> {
@@ -585,15 +587,25 @@ impl Greptime {
             .transpose()
             .map_err(err)?
             .unwrap_or(0);
-        let expected = expected_prefix_count(request)?;
         if u128::from(scanned) != expected {
             return Err("canonical history missing from engine source prefix".into());
         }
         Ok((scope_predicate, scanned, checkpoint))
     }
-    /// Native plans conservatively charge every row in authorized source prefixes.
-    /// Native engine physical segment selection is unavailable in this API.
-    /// rather than claiming access to DataFusion's Parquet segment inventory.
+    fn admitted_prefix_state(
+        &self,
+        request: &QueryRequest,
+        deadline: Instant,
+        cancel: &AtomicBool,
+    ) -> Result<(String, u64, u64), String> {
+        let expected = expected_prefix_count(request)?;
+        if expected > u128::from(request.budgets.scan_rows) {
+            return Err("scan budget exhausted; aggregate totals unavailable".into());
+        }
+        self.prefix_state(request, expected, deadline, cancel)
+    }
+    /// Native plans charge every row in the resolved source prefixes.
+    /// The native backend does not report physical segment selection.
     pub fn plan(
         &self,
         request: QueryRequest,
@@ -604,7 +616,8 @@ impl Greptime {
         let deadline = deadline
             .min(Instant::now() + Duration::from_millis(u64::from(request.budgets.timeout_ms)));
         let (request, _, _) = self.resolve(request, &frontiers)?;
-        let (predicate, scanned, checkpoint) = self.prefix_state(&request, deadline, cancel)?;
+        let (predicate, scanned, checkpoint) =
+            self.admitted_prefix_state(&request, deadline, cancel)?;
         let schemas=self.sql(&format!("SELECT DISTINCT registry_name FROM {TABLE} WHERE {predicate} ORDER BY registry_name"),deadline,cancel)?.into_iter().map(|r|r["registry_name"].as_str().map(str::to_owned).ok_or_else(||"engine schema identity missing".to_owned())).collect::<Result<Vec<_>,_>>()?;
         Ok(QueryPlan {
             version: API_VERSION,
@@ -640,14 +653,8 @@ impl Greptime {
         let deadline =
             deadline.min(started + Duration::from_millis(u64::from(request.budgets.timeout_ms)));
         let (request, offset, after) = self.resolve(request, &frontiers)?;
-        if expected_prefix_count(&request)? > u128::from(request.budgets.scan_rows) {
-            return Err("scan budget exhausted; aggregate totals unavailable".into());
-        }
         let (scope_predicate, scanned, checkpoint) =
-            self.prefix_state(&request, deadline, cancel)?;
-        if scanned > u64::from(request.budgets.scan_rows) {
-            return Err("scan budget exhausted; aggregate totals unavailable".into());
-        }
+            self.admitted_prefix_state(&request, deadline, cancel)?;
         let mut predicates = vec![scope_predicate.clone()];
         if let Some(run) = &request.filter.run {
             predicates.push(format!("run_key={}", string(&run.encoded())));

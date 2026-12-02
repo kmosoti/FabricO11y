@@ -159,9 +159,12 @@ configuration and is not a tool argument.
 
 For Greptime-backed investigations the receiver uses the same typed contract and
 exact source fences. Native physical segment selection is unavailable, so
-`selected_segments` is null. Native plans conservatively charge every row in the
-scoped prefixes. The receiver allows one analytical request at a time; cancellation
-is cooperative between bounded HTTP phases and keeps the reservation until the
+`selected_segments` is null. Native plans and queries charge every row in the
+resolved source prefixes. The receiver refuses a request whose prefix total exceeds
+`budgets.scan_rows` before sending SQL to Greptime. SQLite projection planning
+estimates from manifest metadata and can report a row count above the execution
+budget. The receiver allows one analytical request at a time. Cancellation is
+cooperative between bounded HTTP phases and keeps the reservation until the
 active phase finishes. The default DataFusion pool and spill settings apply to the
 SQLite projection; configure the engine's query pool separately within the same
 receiver-group limit. See [canonical custody](canonical-custody.md).
