@@ -20,6 +20,28 @@ pub enum Error {
     InvalidResponse,
 }
 
+// The canonical client currently exposes backend failures as strings. Recognize
+// only the fixed cursor rejections for an Activity continuation; all other
+// failures, including pressure and authentication, remain backend failures.
+fn classify_backend_error(request: &QueryRequest, error: &str) -> Error {
+    if matches!(request.operation, Operation::Activity { .. })
+        && request.cursor.is_some()
+        && matches!(
+            error,
+            "invalid engine cursor"
+                | "invalid engine cursor signature"
+                | "invalid engine hex"
+                | "cursor expired"
+                | "cursor snapshot mismatch"
+                | "cursor query or scope mismatch"
+        )
+    {
+        Error::InvalidRequest
+    } else {
+        Error::BackendUnavailable
+    }
+}
+
 /// Provisioned independently from the browser request; it is not authentication.
 pub struct QueryPolicy {
     authority: String,
@@ -128,7 +150,7 @@ impl QueryPolicy {
         )
         .await
         .map_err(|_| Error::BackendUnavailable)?
-        .map_err(|_| Error::BackendUnavailable)?;
+        .map_err(|error| classify_backend_error(&q, &error))?;
         let Response::Query { response } = result else {
             return Err(Error::InvalidResponse);
         };
@@ -226,6 +248,40 @@ mod tests {
     }
     fn allowed(p: &QueryPolicy, q: &QueryRequest) -> Result<QueryRequest, Error> {
         p.authorize(&serde_json::to_vec(q).unwrap())
+    }
+    #[test]
+    fn only_known_activity_continuation_cursor_errors_become_bad_requests() {
+        let mut q = activity_request();
+        q.cursor = Some("cursor".into());
+        for error in [
+            "invalid engine cursor",
+            "invalid engine cursor signature",
+            "invalid engine hex",
+            "cursor expired",
+            "cursor snapshot mismatch",
+            "cursor query or scope mismatch",
+        ] {
+            assert_eq!(classify_backend_error(&q, error), Error::InvalidRequest);
+        }
+        for error in [
+            "analytical work deferred by resource pressure",
+            "credential denied",
+            "fabric-server direct timeout",
+            "other cursor failure",
+        ] {
+            assert_eq!(classify_backend_error(&q, error), Error::BackendUnavailable);
+        }
+        q.cursor = None;
+        assert_eq!(
+            classify_backend_error(&q, "cursor snapshot mismatch"),
+            Error::BackendUnavailable
+        );
+        q.operation = Operation::ListRuns;
+        q.cursor = Some("cursor".into());
+        assert_eq!(
+            classify_backend_error(&q, "cursor snapshot mismatch"),
+            Error::BackendUnavailable
+        );
     }
     #[test]
     fn activity_requires_explicit_holder_and_bounded_fixed_scope() {
