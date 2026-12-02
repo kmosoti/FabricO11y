@@ -44,7 +44,7 @@ runs:
       run: |
         set -euo pipefail
         [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
-        [[ "$BUILD_IMAGE" =~ ^ghcr[.]io/kmosoti/fabrico11y-ci@sha256:[0-9a-f]{64}$ ]]
+        [[ "$BUILD_IMAGE" == registry.fedoraproject.org/fedora@sha256:d68cae9185777603262e0a7094f792ffed9326b22e1a03e2d2a1731fc3f94733 ]]
         [[ "$BUILD_INPUTS" =~ ^[0-9a-f]{64}$ ]]
         case "$PROFILE" in verify|native-acceptance) ;; *) exit 1 ;; esac
         case "$LAYER" in sources|compiled) ;; *) exit 1 ;; esac
@@ -59,8 +59,8 @@ runs:
         [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
         worktree_status=$(git status --porcelain)
         [[ -z "$worktree_status" ]]
-        rustc_identity=$(rustc +1.100.0 -vV)
-        cargo_identity=$(cargo +1.100.0 -vV)
+        rustc_identity=$(rustc -vV)
+        cargo_identity=$(cargo -vV)
         native_packages=$(rpm -q gcc binutils glibc openssl-devel)
         native_compilers=''
         if [[ "$PROFILE" == native-acceptance ]]; then

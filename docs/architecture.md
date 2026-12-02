@@ -1,6 +1,6 @@
 # FabricO11y Architecture
 
-`FabricO11y` is a **headless-by-default, CLI-first Linux host, autonomous-agent, and application telemetry sensory plane** built in pure Rust (Edition 2024, Rust 1.100.0). It combines strictly bounded live Linux telemetry collection (`cgroups` v2, `/proc` PSI/swap/zram0, systemd unit hygiene, `inotify`/fd filesystem churn, optional GPU sysfs, versioned Spindle custody projection, and a local tagged-JSONL ingest socket) with an embedded pure-Rust converged storage and causal attribution engine rooted under `/data/fabrico11y`.
+`FabricO11y` is a **headless-by-default, CLI-first Linux host, autonomous-agent, and application telemetry sensory plane** built in pure Rust (Edition 2024, Rust 1.100.1). It combines strictly bounded live Linux telemetry collection (`cgroups` v2, `/proc` PSI/swap/zram0, systemd unit hygiene, `inotify`/fd filesystem churn, optional GPU sysfs, versioned Spindle custody projection, and a local tagged-JSONL ingest socket) with an embedded pure-Rust converged storage and causal attribution engine rooted under `/data/fabrico11y`.
 
 ## 1. Crate & Authority Boundaries
 
@@ -809,17 +809,18 @@ flowchart LR
     Plan --> Cold["Compare both lanes on each hosted VM"]
     Cold --> Warm["Repeat with exact cache hits on fresh hosted runners"]
     Warm --> Review["Review adoption in development checks"]
-    Review --> Verify["verify uses the pinned seeded common image"]
-    Review --> Acceptance["native-acceptance uses the pinned native image"]
+    Review --> Verify["Qualify the common image for verify"]
+    Review --> Acceptance["Qualify the native image for native-acceptance"]
 ```
 
 Routine qualification checks simulate plan and report behavior with offline
 fixtures. An explicit live comparison runs both variants on the same hosted
 VM for each cold or warm pair. Each lane uses a fresh container store. Warm lanes restore
-only their exact trial cache. The development jobs use the qualified image
-digests and check the installed tools against the source pins before restoring
-caches. The seeded release launcher falls back to Cargo when the checkout's
-seed policy differs. Dependency sources can be reused across revisions.
+only their exact trial cache. For the Rust 1.100.1 transition, both required
+development jobs start from pinned Fedora and install the checkout's compiler.
+The native job installs its separate proof, fuzz and engine tools. Updating a
+tool-image digest requires a matched qualification run on the new compiler.
+Dependency source archives can be reused across revisions.
 Compiled Cargo and fuzz archives require the exact tested commit and
 compatible build inputs.
 Only successful `develop` pushes publish these caches. See

@@ -19,9 +19,9 @@ version = "0.1.0"
 edition = "2024"
 MANIFEST
 printf 'fn main() { println!("paired witness"); }\n' > src/main.rs
-cargo +1.100.0 generate-lockfile --offline
-cargo +1.100.0 build --offline --locked
-cargo +1.100.0 build --offline --locked --release
+cargo +1.100.1 generate-lockfile --offline
+cargo +1.100.1 build --offline --locked
+cargo +1.100.1 build --offline --locked --release
 tar -C "$work" -cf "$work/target.tar" target
 tar -C "$work/restored" -xf "$work/target.tar"
 

@@ -3,7 +3,7 @@
 ## Evidence desk
 
 Build the shared reducer first. From the repository root on Fedora run the
-following with Rust 1.100.0, the `wasm32-unknown-unknown` target and Node 26.
+following with Rust 1.100.1, the `wasm32-unknown-unknown` target and Node 26.
 
 ```sh
 export TMPDIR=/data/tmp CARGO_TARGET_DIR=/data/cargo-target

@@ -11,8 +11,8 @@ License:        Apache-2.0 AND MIT AND BSD-3-Clause AND Unicode-3.0 AND Zlib
 URL:            https://github.com/kmosoti/FabricO11y
 Source0:        fabrico11y-%{pkg_ver}-%{alpha_tag}.tar.gz
 ExclusiveArch:  x86_64
-BuildRequires:  rust >= 1.100.0
-BuildRequires:  cargo >= 1.100.0
+BuildRequires:  rust >= 1.100.1
+BuildRequires:  cargo >= 1.100.1
 BuildRequires:  gcc
 BuildRequires:  pkgconf-pkg-config
 BuildRequires:  python3
@@ -26,11 +26,11 @@ The user services are opt-in and require explicit configuration.
 %autosetup -n fabrico11y-%{pkg_ver}-%{alpha_tag}
 
 %build
-# The builder must supply Rust 1.100.0 and an already populated Cargo cache.
+# The builder must supply Rust 1.100.1 and an already populated Cargo cache.
 : "${CARGO_BUILD_TARGET_DIR:=/data/cargo-target}"
 export CARGO_BUILD_TARGET_DIR
 python3 packaging/dependency-notices.py dependency-notices
-test "$(rustc --version | cut -d' ' -f2)" = 1.100.0
+test "$(rustc --version | cut -d' ' -f2)" = 1.100.1
 cargo build --locked --offline --release -p fabric -p fabric-cli -p fabric-query -p fabric-server -p fabric-mcp --bins -j 2
 
 %install
