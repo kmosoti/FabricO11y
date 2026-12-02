@@ -3,9 +3,9 @@ version = 1
 resource_profile = "resource-profile.toml"
 
 [baseline]
-source_commit = "7de9e1918802f51ca108b1e9fd54005236982390"
-rustc_commit = "0ef1bc386059596dada8fb65b50425aab2ea637a"
-rustc_release = "1.100.0"
+source_commit = "6fc804629c419c08eb3a1d64216102d4a8ebc9ce"
+rustc_commit = "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"
+rustc_release = "1.100.1"
 target = "x86_64-unknown-linux-gnu"
 build_profile = "release"
 fixture = "xtask/src/bin/collection-resources.rs"
