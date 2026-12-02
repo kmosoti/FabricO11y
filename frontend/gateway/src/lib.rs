@@ -28,7 +28,10 @@ fn classify_backend_error(request: &QueryRequest, error: &str) -> Error {
         && request.cursor.is_some()
         && matches!(
             error,
-            "invalid engine cursor"
+            "invalid cursor"
+                | "invalid cursor signature"
+                | "invalid cursor encoding"
+                | "invalid engine cursor"
                 | "invalid engine cursor signature"
                 | "invalid engine hex"
                 | "cursor expired"
@@ -254,6 +257,9 @@ mod tests {
         let mut q = activity_request();
         q.cursor = Some("cursor".into());
         for error in [
+            "invalid cursor",
+            "invalid cursor signature",
+            "invalid cursor encoding",
             "invalid engine cursor",
             "invalid engine cursor signature",
             "invalid engine hex",
