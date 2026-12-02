@@ -11,7 +11,7 @@ COPY .github/scripts/install-toolchain.sh .github/scripts/install-schema-tools.s
 RUN HOME=/opt/fabrico11y CARGO_HOME=/opt/fabrico11y/.cargo sh .github/scripts/install-toolchain.sh \
     && sh .github/scripts/install-schema-tools.sh \
     && dnf clean all
-RUN rustup default 1.100.0 && sh .github/scripts/check-ci-image-tools.sh common
+RUN rustup default 1.100.1 && sh .github/scripts/check-ci-image-tools.sh common
 
 FROM common AS common-seed-builder
 ARG SOURCE_REVISION

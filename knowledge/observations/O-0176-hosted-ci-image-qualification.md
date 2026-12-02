@@ -105,3 +105,11 @@ inputs match.
 The [native trial](https://github.com/kmosoti/FabricO11y/actions/runs/44465624718)
 and [seeded trial](https://github.com/kmosoti/FabricO11y/actions/runs/44484088120)
 retain the environment, phase times, and exact cache receipts.
+
+## Rust 1.100.1 transition, December 2, 2026
+
+The qualified image digests above identify images built with Rust 1.100.0.
+Rust 1.100.1 corrects an Iterator inference regression. Development checks
+use the pinned Fedora bootstrap path during the compiler change. A replacement
+image requires an offline tool check and a matched hosted comparison before
+adoption. [Rust 1.100.1 release](https://blog.rust-lang.org/2026/11/27/Rust-1.100.1/)

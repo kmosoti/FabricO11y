@@ -18,12 +18,12 @@ set -o pipefail
 export TMPDIR=/data/tmp CARGO_BUILD_TARGET_DIR=/data/cargo-target
 export FABRIC_DATA_DIR=/data/fabrico11y
 if [[ -z "${FABRIC_TEST_BIN_DIR:-}" ]]; then
-  cargo +1.100.0 build --locked --release -p fabric -p fabric-cli -p fabric-server \
+  cargo +1.100.1 build --locked --release -p fabric -p fabric-cli -p fabric-server \
     --bin fabric --bin fabric-adapter --bin spindle --bin fabric-server -j 2
   FABRIC_TEST_BIN_DIR=$CARGO_BUILD_TARGET_DIR/release
 fi
 test_bin=$(
-  cargo +1.100.0 test --locked -j 2 -p xtask --features deployment-qualification \
+  cargo +1.100.1 test --locked -j 2 -p xtask --features deployment-qualification \
     --test deployment_profiles --no-run \
     --target-dir /data/cargo-target --message-format=json |
     jq -er 'select(.reason == "compiler-artifact" and .target.name == "deployment_profiles" and .executable != null) | .executable'

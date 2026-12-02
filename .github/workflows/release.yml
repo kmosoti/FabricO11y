@@ -76,12 +76,14 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Trust workspace and verify pinned Rust 1.100.0
+      - name: Trust workspace and install the pinned Rust compiler
         run: |
           set -eu
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           expected=$(sed -En 's/^channel = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' rust-toolchain.toml)
+          test -n "$expected"
+          rustup toolchain install "$expected" --profile minimal --no-self-update
           actual=$(rustc --version | cut -d' ' -f2)
           test "$actual" = "$expected"
       - name: Install RPM build prerequisites
@@ -156,7 +158,7 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Install pinned Rust 1.100.0 from rust-toolchain.toml
+      - name: Install the Debian build toolchain from rust-toolchain.toml
         run: |
           set -eu
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -253,11 +255,14 @@ jobs:
           export TMPDIR="$RUNNER_TEMP"
           tools="$RUNNER_TEMP/web-tools"
           mkdir -p "$tools/bin" "$tools/bindgen" "$RUNNER_TEMP/web-dist" "$RUNNER_TEMP/web-stage" "$RUNNER_TEMP/web-inspect" web-preflight
-          if ! rustup run 1.100.0 rustc --version >/dev/null 2>&1; then
-            rustup toolchain install 1.100.0 --profile minimal --no-self-update
+          product_rust=$(sed -En 's/^channel = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' rust-toolchain.toml)
+          test -n "$product_rust"
+          if ! rustup run "$product_rust" rustc --version >/dev/null 2>&1; then
+            rustup toolchain install "$product_rust" --profile minimal --no-self-update
           fi
-          rustup run 1.100.0 rustc --version | grep -F 'rustc 1.100.0 '
-          rustup target add --toolchain 1.100.0 wasm32-unknown-unknown
+          test "$(rustup run "$product_rust" rustc --version | cut -d' ' -f2)" = "$product_rust"
+          rustup target add --toolchain "$product_rust" wasm32-unknown-unknown
+          printf 'FABRIC_PRODUCT_RUST=%s\n' "$product_rust" >> "$GITHUB_ENV"
           curl --fail --location --retry 3 --max-time 120 -o "$tools/trunk.tar.gz" https://github.com/trunk-rs/trunk/releases/download/v0.22.1/trunk-x86_64-unknown-linux-musl.tar.gz
           printf '%s  %s\n' a1fe5cd6b053f5a76f66b598d296022a7f06f56def6013cc16cd6897d53f5363 "$tools/trunk.tar.gz" | sha256sum -c -
           tar -xzf "$tools/trunk.tar.gz" -C "$tools/bin" trunk
@@ -275,7 +280,7 @@ jobs:
           printf '%s  %s\n' bad4b6524b2c8e4b27b9aa69bde1a4b9a05ec8887c77ef0d34300f5825acd97c "$tools/bin/wasm-opt" | sha256sum -c -
           "$tools/bin/wasm-opt" --version | grep -F 'version 131'
           export PATH="$tools/bin:$PATH"
-          cargo +1.100.0 fetch --locked --manifest-path frontend/Cargo.toml
+          cargo fetch --locked --manifest-path frontend/Cargo.toml
           # An explicit Rust asset selects wasm-opt z; implicit Trunk discovery disables it.
           html=frontend/fabric-ui-dom/preflight-build.html
           trap 'rm -f "$html"' EXIT
@@ -310,8 +315,8 @@ jobs:
           frontend_lock=$(sha256sum frontend/Cargo.lock | cut -d' ' -f1)
           gateway_lock=$(sha256sum frontend/gateway/Cargo.lock | cut -d' ' -f1)
           jq -n --arg commit "$GITHUB_SHA" --arg tree "$SOURCE_TREE" --arg tag "$RELEASE_TAG" \
-            --arg frontend_lock_sha256 "$frontend_lock" --arg gateway_lock_sha256 "$gateway_lock" \
-            '{schema:"fabrico11y.web.preflight.v1",commit:$commit,tree:$tree,tag:$tag,frontend_lock_sha256:$frontend_lock_sha256,gateway_lock_sha256:$gateway_lock_sha256,rust:"1.100.0",trunk:"0.22.1",wasm_bindgen:"0.2.130",wasm_opt:"version_131",build:"release; wasm-opt z",profile:"static preflight only"}' > "$stage/MANIFEST.json"
+            --arg frontend_lock_sha256 "$frontend_lock" --arg gateway_lock_sha256 "$gateway_lock" --arg rust "$FABRIC_PRODUCT_RUST" \
+            '{schema:"fabrico11y.web.preflight.v1",commit:$commit,tree:$tree,tag:$tag,frontend_lock_sha256:$frontend_lock_sha256,gateway_lock_sha256:$gateway_lock_sha256,rust:$rust,trunk:"0.22.1",wasm_bindgen:"0.2.130",wasm_opt:"version_131",build:"release; wasm-opt z",profile:"static preflight only"}' > "$stage/MANIFEST.json"
           printf '%s\n' 'Static web preflight only. No service, gateway or authentication is included.' > "$stage/README.txt"
           archive="web-preflight/$prefix.tar.gz"
           tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$RUNNER_TEMP/web-stage" -cf - "$prefix" | gzip -n > "$archive"
@@ -373,8 +378,8 @@ jobs:
           (cd "$dist" && sha256sum index.html *.css *.js *.wasm) > "$stage/SOURCE-SHA256SUMS"
           frontend_lock=$(sha256sum frontend/Cargo.lock | cut -d' ' -f1)
           jq -n --arg commit "$GITHUB_SHA" --arg tree "$SOURCE_TREE" --arg tag "$RELEASE_TAG" \
-            --arg frontend_lock_sha256 "$frontend_lock" --arg generation "$(jq -er .generation "$stage/pwa/build.json")" \
-            '{schema:"fabrico11y.pwa.preflight.v1",commit:$commit,tree:$tree,tag:$tag,frontend_lock_sha256:$frontend_lock_sha256,generation:$generation,rust:"1.100.0",trunk:"0.22.1",wasm_bindgen:"0.2.130",wasm_opt:"version_131",build:"release; wasm-opt z",profile:"optional PWA static preflight only"}' > "$stage/MANIFEST.json"
+            --arg frontend_lock_sha256 "$frontend_lock" --arg rust "$FABRIC_PRODUCT_RUST" --arg generation "$(jq -er .generation "$stage/pwa/build.json")" \
+            '{schema:"fabrico11y.pwa.preflight.v1",commit:$commit,tree:$tree,tag:$tag,frontend_lock_sha256:$frontend_lock_sha256,generation:$generation,rust:$rust,trunk:"0.22.1",wasm_bindgen:"0.2.130",wasm_opt:"version_131",build:"release; wasm-opt z",profile:"optional PWA static preflight only"}' > "$stage/MANIFEST.json"
           (cd "$stage" && find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS && sha256sum --check --strict SHA256SUMS)
           test -z "$(find "$stage" ! -type d ! -type f -print -quit)"
           test "$(find "$stage" -type f | wc -l)" -eq 16

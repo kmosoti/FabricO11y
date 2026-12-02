@@ -15,8 +15,13 @@ const BINARY: &str = "cache-fixture";
 
 fn cargo(root: &Path) -> Command {
     let mut command = Command::new("cargo");
+    let toolchain = include_str!("../../rust-toolchain.toml")
+        .lines()
+        .find_map(|line| line.strip_prefix("channel = "))
+        .expect("pinned Rust channel")
+        .trim_matches('"');
     command
-        .arg("+1.100.0")
+        .arg(format!("+{toolchain}"))
         .current_dir(root)
         .env("CARGO_TARGET_DIR", root.join("target"))
         .env("CARGO_BUILD_BUILD_DIR", root.join("target"))

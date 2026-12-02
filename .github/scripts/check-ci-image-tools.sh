@@ -1,8 +1,8 @@
 #!/bin/sh
 # Check the installed runtime with network access disabled by the caller.
 set -eu
-(cd / && rustc --version) | grep -E '^rustc 1\.100\.0 '
-product_components=$(rustup component list --toolchain 1.100.0 --installed)
+(cd / && rustc --version) | grep -E '^rustc 1\.100\.1 '
+product_components=$(rustup component list --toolchain 1.100.1 --installed)
 for component in rustfmt clippy; do
     printf '%s\n' "$product_components" | grep -E "^$component-"
 done

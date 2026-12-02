@@ -1,10 +1,10 @@
 # Fedora RPM
 
-The x86_64 build uses Rust 1.100.0 and the checked-in lockfile. The release candidate spec produces version `0.2.0`, release `0.rc.1` plus the Fedora distribution suffix. Check the recorded Fedora profile before deployment. Fedora 45 requires a package signature trusted by the installing system. Before publishing, a maintainer must sign the RPM with an authorized release key (or verify SLSA build provenance with `gh attestation verify`) and verify it; no release key is supplied here. An unsigned local test RPM is not a release artifact. No package script starts, enables, stops or migrates services or changes user data.
+The x86_64 build uses Rust 1.100.1 and the checked-in lockfile. The release candidate spec produces version `0.2.0`, release `0.rc.1` plus the Fedora distribution suffix. Check the recorded Fedora profile before deployment. Fedora 45 requires a package signature trusted by the installing system. Before publishing, a maintainer must sign the RPM with an authorized release key (or verify SLSA build provenance with `gh attestation verify`) and verify it; no release key is supplied here. An unsigned local test RPM is not a release artifact. No package script starts, enables, stops or migrates services or changes user data.
 
 ## Build from a source checkout
 
-Install `rpm-build`, `systemd-rpm-macros`, Rust 1.100.0, GCC, `pkgconf-pkg-config`, and Python 3. The build verifies the dependency notices with `packaging/dependency-notices.py`. The locked crates build bundled SQLite and Zstandard with a C compiler. Set `CANDIDATE_COMMIT` to the exact committed revision and populate Cargo's cache before building. The spec uses offline Cargo and defaults its build target to `/data/cargo-target`. You can set `CARGO_BUILD_TARGET_DIR` to any writable disk-backed directory with sufficient space.
+Install `rpm-build`, `systemd-rpm-macros`, Rust 1.100.1, GCC, `pkgconf-pkg-config`, and Python 3. The build verifies the dependency notices with `packaging/dependency-notices.py`. The locked crates build bundled SQLite and Zstandard with a C compiler. Set `CANDIDATE_COMMIT` to the exact committed revision and populate Cargo's cache before building. The spec uses offline Cargo and defaults its build target to `/data/cargo-target`. You can set `CARGO_BUILD_TARGET_DIR` to any writable disk-backed directory with sufficient space.
 
 ```sh
 export TMPDIR=/path/on/disk/tmp CARGO_BUILD_TARGET_DIR=/path/on/disk/cargo-target

@@ -119,202 +119,51 @@ fn main_human_gate_and_ci_workflows_enforce_promotion_invariants() {
             "save-ci-cache missing {cached_path}"
         );
     }
+    assert!(dev.contains("/github/home/.local/share/fabrico11y/proof-tools"));
+    assert!(dev.contains("steps.proof-tools-cache.outputs.cache-hit != 'true'"));
     for tool_bundle in ["schema-tools", "engine-tools", "proof-tools"] {
         assert!(!restore.contains(&format!("/fabrico11y/{tool_bundle}")));
         assert!(!save.contains(&format!("/fabrico11y/{tool_bundle}")));
-        assert!(!dev.contains(&format!("/fabrico11y/{tool_bundle}")));
     }
 }
 
 #[test]
-fn development_jobs_partition_checks_and_preflight_their_image_pins() {
-    let workflow = fs::read_to_string(repo_root().join(".github/workflows/development-checks.yml"))
-        .expect("read development-checks.yml");
+fn development_jobs_bootstrap_fedora_and_preserve_their_checks() {
+    let workflow =
+        fs::read_to_string(repo_root().join(".github/workflows/development-checks.yml")).unwrap();
     let (native, verify) = workflow
         .split_once("\n  native-acceptance:\n")
         .and_then(|(_, jobs)| jobs.split_once("\n  verify:\n"))
-        .expect("both required jobs are present");
-
-    assert!(!workflow.contains("xtask check --tier"));
-    assert_eq!(workflow.matches("xtask check --group workspace").count(), 1);
-    assert_eq!(workflow.matches("xtask check --group native").count(), 1);
-    assert_eq!(workflow.matches("xtask check --group workflow").count(), 1);
-
-    assert!(native.contains("xtask check --group native"));
+        .unwrap();
+    for (job, profile) in [(native, "native-acceptance"), (verify, "verify")] {
+        assert!(job.contains("run: dnf -y install git"));
+        assert!(job.find("dnf -y install git").unwrap() < job.find("actions/checkout@").unwrap());
+        assert!(job.contains("sh .github/scripts/install-toolchain.sh"));
+        assert!(job.contains(&format!("profile: {profile}")));
+        assert_eq!(
+            job.matches("image: *stock-image").count(),
+            if profile == "verify" { 3 } else { 2 }
+        );
+        assert!(job.contains("github.event_name == 'push' && github.ref == 'refs/heads/develop'"));
+    }
+    assert!(native.contains("registry.fedoraproject.org/fedora@sha256:d68cae9185777603262e0a7094f792ffed9326b22e1a03e2d2a1731fc3f94733"));
+    assert!(native.contains("install-verification-tools.sh"));
+    assert!(native.contains("verification/aeneas.opam.lock"));
     assert!(native.contains("jj git init --colocate"));
+    assert!(native.contains("xtask check --group native"));
     assert!(native.contains("check-engine.sh"));
     assert!(native.contains("xtask fuzz smoke"));
     assert!(native.contains("xtask fuzz scheduled"));
-
+    assert!(verify.contains("install-schema-tools.sh"));
     assert!(verify.contains("xtask check --group workspace"));
-    assert!(verify.contains("seed=/opt/fabrico11y/compiler-seed"));
-    assert!(verify.contains("exec \"$seed/release-build\""));
-    assert!(verify.contains("exec cargo build --locked --release --workspace --bins --examples"));
+    assert!(verify.contains("cargo build --locked --release --workspace --bins --examples"));
     assert!(verify.contains("xtask collection smoke"));
-    assert!(verify.contains(
-        "if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'\n        run: cargo xtask check --group workflow"
-    ));
-    assert!(!verify.contains("jj git init --colocate"));
-    assert!(!workflow.contains("run: sh .github/scripts/install-"));
-    assert!(workflow.contains("RUSTUP_AUTO_INSTALL: '0'"));
-    assert!(native.contains("CI_IMAGE_FLAVOR: native"));
-    assert!(!native.contains("CI_IMAGE_SEED_REVISION:"));
-    assert!(!workflow.contains("release-build --preflight"));
-    assert!(verify.contains("CI_IMAGE_FLAVOR: common"));
-    assert!(native.contains("run: &ci-image-preflight |"));
-    assert!(verify.contains("run: *ci-image-preflight"));
-    for (job, image) in [
-        (native, "native-ci-image"),
-        (verify, "common-seeded-ci-image"),
-    ] {
-        let digest = job
-            .lines()
-            .find_map(|line| {
-                line.trim().strip_prefix(&format!(
-                    "image: &{image} ghcr.io/kmosoti/fabrico11y-ci@sha256:"
-                ))
-            })
-            .expect("pin the same image used by the job's cache");
-        assert!(
-            digest.len() == 64
-                && digest
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        );
-        assert_eq!(job.matches(&format!("image: *{image}")).count(), 2);
-    }
-    for source_pin in [
-        "rust-toolchain.toml",
-        ".github/scripts/install-toolchain.sh",
-        ".github/scripts/install-schema-tools.sh",
-        ".github/scripts/check-ci-image-tools.sh",
-        "verification/aeneas.opam.lock",
-        ".github/scripts/install-verification-tools.sh",
-        ".github/scripts/install-engine-tools.sh",
-    ] {
-        assert!(
-            native.contains(source_pin),
-            "preflight missing {source_pin}"
-        );
-    }
-    assert!(native.contains("sh \"$bootstrap/.github/scripts/check-ci-image-tools.sh\""));
-    assert!(native.contains("safe.directory \"$GITHUB_WORKSPACE\""));
-    let publisher_revision = verify
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("CI_IMAGE_SEED_REVISION: "))
-        .expect("seeded check pins the publisher revision independently of the checkout");
-    assert!(
-        publisher_revision.len() == 40
-            && publisher_revision
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-    );
-    assert!(native.contains(
-        "ci-image-paired-seed.sh revision \"$seed/provenance/revision\" \"$CI_IMAGE_SEED_REVISION\""
-    ));
-    assert!(native.contains("sha256sum --check --strict --status provenance/tools.sha256"));
-}
-
-#[cfg(unix)]
-#[test]
-fn seeded_adoption_builds_without_the_seed_after_policy_changes() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let workflow =
-        fs::read_to_string(repo_root().join(".github/workflows/development-checks.yml")).unwrap();
-    let release = workflow
-        .split_once("      - name: Build release collection executables\n")
-        .unwrap()
-        .1
-        .split_once("        run: |\n")
-        .unwrap()
-        .1
-        .split_once("      - name:")
-        .unwrap()
-        .0;
-    let release = release.replace(
-        "seed=/opt/fabrico11y/compiler-seed",
-        "seed=\"$TEST_SEED_ROOT\"",
-    );
-
-    let scratch = xtask::evidence::non_tmp_tempdir().unwrap();
-    let root = scratch.path();
-    let bin = root.join("bin");
-    let seed = root.join("seed");
-    let checkout = root.join(".github/ci-images");
-    fs::create_dir(&bin).unwrap();
-    fs::create_dir(&seed).unwrap();
-    fs::create_dir_all(&checkout).unwrap();
-
-    let launcher = b"#!/bin/sh\nprintf 'seed launcher was executed\\n'\n";
-    let wrapper = b"#!/bin/sh\nexit 1\n";
-    fs::write(seed.join("release-build"), launcher).unwrap();
-    fs::set_permissions(
-        seed.join("release-build"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
-    fs::write(seed.join("registry-rustc"), wrapper).unwrap();
-    fs::write(checkout.join("compiler-seed-release.sh"), launcher).unwrap();
-    fs::write(checkout.join("compiler-seed-registry-rustc.sh"), wrapper).unwrap();
-    fs::write(
-        bin.join("cargo"),
-        b"#!/bin/sh\nprintf 'plain cargo: %s\\n' \"$*\"\n",
-    )
-    .unwrap();
-    fs::set_permissions(bin.join("cargo"), fs::Permissions::from_mode(0o755)).unwrap();
-
-    let mut policy_pins = Vec::new();
-    for (name, file) in [
-        ("CI_IMAGE_SEED_BUILDER_SHA256", "compiler-seed-build.sh"),
-        ("CI_IMAGE_SEED_PACKAGES_SHA256", "compiler-seed-packages.py"),
-    ] {
-        let prefix = format!("{name}: ");
-        let digest = workflow
-            .lines()
-            .find_map(|line| line.trim().strip_prefix(&prefix))
-            .expect("publisher pins the exact policy file");
-        policy_pins.push((name, digest));
-        fs::copy(
-            repo_root().join(".github/ci-images").join(file),
-            checkout.join(file),
-        )
-        .unwrap();
-    }
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-    let probe = || {
-        let result = std::process::Command::new("sh")
-            .args(["-c", &release])
-            .current_dir(root)
-            .env("PATH", &path)
-            .env("TEST_SEED_ROOT", &seed)
-            .envs(policy_pins.iter().copied())
-            .output()
-            .unwrap();
-        assert!(result.status.success(), "{:?}", result);
-        result
-    };
-
-    assert_eq!(probe().stdout, b"seed launcher was executed\n");
-    for file in [
-        "compiler-seed-build.sh",
-        "compiler-seed-packages.py",
-        "compiler-seed-release.sh",
-        "compiler-seed-registry-rustc.sh",
-    ] {
-        let source = checkout.join(file);
-        let original = fs::read(&source).unwrap();
-        let mut changed = original.clone();
-        changed.extend_from_slice(b"\n# Changed checked-out seed policy\n");
-        fs::write(&source, changed).unwrap();
-        let result = probe();
-        assert_eq!(
-            result.stdout, b"plain cargo: build --locked --release --workspace --bins --examples\n",
-            "{file}"
-        );
-        assert!(String::from_utf8_lossy(&result.stderr).contains(file));
-        fs::write(&source, original).unwrap();
-    }
+    assert!(verify.contains("xtask check --group workflow"));
+    assert_eq!(workflow.matches("xtask check --group workspace").count(), 1);
+    assert_eq!(workflow.matches("xtask check --group native").count(), 1);
+    assert_eq!(workflow.matches("xtask check --group workflow").count(), 1);
+    assert!(!workflow.contains("xtask check --tier"));
+    assert!(!workflow.contains("/opt/fabrico11y/compiler-seed"));
 }
 
 #[test]
@@ -347,7 +196,6 @@ fn image_qualification_runs_the_develop_push_workload() {
             "paired trial missing shared workload command: {command}"
         );
         if command == "cargo build --locked --release --workspace --bins --examples" {
-            assert!(development.contains("exec \"$seed/release-build\""));
             assert!(seeded_launcher.lines().any(|line| line.trim() == command));
             continue;
         }
@@ -562,20 +410,9 @@ fn release_workflow_and_deb_packaging_enforce_glibc_slsa_and_pins() {
         "release workflow must verify pinned rustup-init SHA-256 digest"
     );
     let dev_checks =
-        fs::read_to_string(repo_root().join(".github/workflows/development-checks.yml"))
-            .expect("read .github/workflows/development-checks.yml");
-    assert!(
-        dev_checks.contains("ghcr.io/kmosoti/fabrico11y-ci@sha256:"),
-        "development-checks.yml must pin immutable ghcr.io/kmosoti/fabrico11y-ci@sha256: images"
-    );
-    assert!(
-        dev_checks.contains("bootstrap=/opt/fabrico11y/bootstrap")
-            && dev_checks.contains(".github/scripts/install-toolchain.sh")
-            && dev_checks.contains("sha256sum < \"$1\"")
-            && dev_checks.contains("sha256sum < \"$2\"")
-            && dev_checks.contains("require_image_input \"$path\" \"$bootstrap/$path\""),
-        "development-checks.yml must verify /opt/fabrico11y/bootstrap/.github/scripts/install-toolchain.sh via sha256sum"
-    );
+        fs::read_to_string(repo_root().join(".github/workflows/development-checks.yml")).unwrap();
+    assert!(dev_checks.contains("registry.fedoraproject.org/fedora@sha256:"));
+    assert!(dev_checks.contains("sh .github/scripts/install-toolchain.sh"));
     let without_vartmp = release.replace("/var/tmp", "");
     assert!(
         !without_vartmp.contains("/tmp"),

@@ -44,11 +44,14 @@ jobs:
           set -euo pipefail
           tools="$RUNNER_TEMP/frontend-tools"
           mkdir -p "$tools/bin" "$tools/downloads" "$tools/bindgen"
-          if ! rustup run 1.100.0 rustc --version >/dev/null 2>&1; then
-            rustup toolchain install 1.100.0 --profile minimal --no-self-update
+          product_rust=$(sed -En 's/^channel = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' rust-toolchain.toml)
+          test -n "$product_rust"
+          if ! rustup run "$product_rust" rustc --version >/dev/null 2>&1; then
+            rustup toolchain install "$product_rust" --profile minimal --no-self-update
           fi
-          rustup run 1.100.0 rustc --version | grep -F 'rustc 1.100.0 '
-          rustup target add --toolchain 1.100.0 wasm32-unknown-unknown
+          test "$(rustup run "$product_rust" rustc --version | cut -d' ' -f2)" = "$product_rust"
+          rustup target add --toolchain "$product_rust" wasm32-unknown-unknown
+          printf 'FABRIC_PRODUCT_RUST=%s\n' "$product_rust" >> "$GITHUB_ENV"
           curl --fail --location --retry 3 --max-time 120 -o "$tools/downloads/trunk.tar.gz" https://github.com/trunk-rs/trunk/releases/download/v0.22.1/trunk-x86_64-unknown-linux-musl.tar.gz
           printf '%s  %s\n' a1fe5cd6b053f5a76f66b598d296022a7f06f56def6013cc16cd6897d53f5363 "$tools/downloads/trunk.tar.gz" | sha256sum -c -
           tar -xzf "$tools/downloads/trunk.tar.gz" -C "$tools/bin" trunk
@@ -64,7 +67,7 @@ jobs:
         run: |
           set -euo pipefail
           export TMPDIR="$RUNNER_TEMP"
-          cargo +1.100.0 fetch --locked --manifest-path frontend/Cargo.toml
+          cargo fetch --locked --manifest-path frontend/Cargo.toml
           cd frontend/fabric-ui-dom
           # Debug Trunk build skips wasm-opt; no size or release performance claim.
           trunk build --locked --offline --dist "$RUNNER_TEMP/ui-dist"

@@ -1,7 +1,7 @@
 # Nix and NixOS installation
 
 The FabricO11y flake builds six executables for `x86_64-linux` using Rust
-1.100.0 and the repository's Cargo lockfile. Run these commands from the
+1.100.1 and the repository's Cargo lockfile. Run these commands from the
 release checkout or use `github:kmosoti/FabricO11y/v0.1.0-alpha.3` as the
 flake reference. Alpha.3 uses the stable NixOS 26.05 package set.
 `fabrico11y` and `fabrico11y-26_05` select the same package and app.

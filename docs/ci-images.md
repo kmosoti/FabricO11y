@@ -11,7 +11,7 @@ selected images in network-disabled containers before publishing
 commit-tagged images to GitHub Container Registry. The run summary records
 each immutable digest.
 
-The common image contains Rust 1.100.0, Jujutsu, Weaver, and native build
+The common image is built from the Rust pin in `rust-toolchain.toml` and includes Jujutsu, Weaver, and native build
 prerequisites. The native image adds Verus and its Z3, Charon and Aeneas,
 Lean and its compiled libraries, cargo-fuzz, and Greptime. Image builds reuse
 the repository's pinned bootstrap scripts. The native image discards upstream
@@ -150,12 +150,17 @@ from tool-only results and use the same cold and warm timing gates.
 
 ## Adopt or revert
 
-The development workflow runs `verify` in the qualified common compiler-seed
-image and `native-acceptance` in the qualified native image. Both jobs check
-the installed tools and source pins before restoring Cargo caches. The native
-job verifies the installed engine version and checksum. The common job uses
-the seed for compatible release builds and runs Cargo directly when the
-checkout's seed policy changes. Neither job downloads the baked tools.
+Development checks use the pinned Fedora bootstrap jobs during the Rust
+1.100.1 upgrade. The jobs verify the merge preview and install the checkout's
+toolchain before running the workspace and native checks. The previously
+qualified image digests contain Rust 1.100.0. The procedure below applies
+when adopting replacement images.
+
+Once replacement images qualify, pin the common compiler-seed image in
+`verify` and the native image in `native-acceptance`. Check the installed
+tools and source pins before restoring Cargo caches. Verify the native engine
+version and checksum. Enable the common seed for compatible release builds
+and preserve the direct Cargo fallback when seed policy changes.
 
 Dependency source archives can be reused across source revisions. Keys for
 compiled artifacts and fuzz outputs include the image digest, compiler,

@@ -4,7 +4,7 @@
 # with the crates.io sparse index and itoa 1.0.18 for the offline fixture.
 set -euo pipefail
 
-[[ "$(cargo -V)" == 'cargo 1.100.0 '* ]]
+[[ "$(cargo -V)" == 'cargo 1.100.1 '* ]]
 source /test/compiler-seed-release.sh
 export HOME=/github/home CARGO_HOME="$cargo_home" CARGO_TARGET_DIR="$workspace/target"
 export CI=true GITHUB_ACTIONS=true CARGO_BUILD_JOBS=4 CARGO_INCREMENTAL=0
@@ -28,7 +28,7 @@ edition = "2024"
 itoa = "=1.0.18"
 MANIFEST
 printf 'fn main() { println!("{}", itoa::Buffer::new().format(42)); }\n' > src/main.rs
-printf '[toolchain]\nchannel = "1.100.0"\n' > rust-toolchain.toml
+printf '[toolchain]\nchannel = "1.100.1"\n' > rust-toolchain.toml
 : > .cargo/config.toml
 cargo generate-lockfile --offline
 cargo metadata --locked --filter-platform x86_64-unknown-linux-gnu --format-version 1 |
