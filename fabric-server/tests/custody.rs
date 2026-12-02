@@ -217,6 +217,63 @@ fn raw_authenticated_call(
 }
 
 #[test]
+fn canonical_ingest_requires_proof_on_each_connection() {
+    use std::io::{ErrorKind, Read};
+    use std::net::TcpStream;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Receiver::new(dir.path(), &["alpha"]);
+    let record = raw(1);
+    let request = Request::Ingest {
+        origin: "alpha".into(),
+        records: vec![row(1, record.clone())],
+    };
+    let body = serde_json::to_vec(&request).unwrap();
+    assert!(body.len() <= canonical::MAX_HANDSHAKE_FRAME);
+
+    for after_challenge in [false, true] {
+        let mut stream = TcpStream::connect(&server.endpoint).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        if after_challenge {
+            let nonce = canonical::random_nonce_hex().unwrap();
+            let hello = canonical::ClientHello {
+                version: canonical::AUTH_HANDSHAKE_VERSION,
+                client_nonce: nonce.clone(),
+            };
+            canonical::write_frame(&mut stream, &serde_json::to_vec(&hello).unwrap(), deadline)
+                .unwrap();
+            let challenge: canonical::ServerChallenge =
+                serde_json::from_slice(&canonical::read_frame(&mut stream, deadline).unwrap())
+                    .unwrap();
+            canonical::verify_server_challenge(&server.token("alpha"), &nonce, &challenge).unwrap();
+        }
+        canonical::write_frame(&mut stream, &body, deadline).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        match stream.read(&mut [0]) {
+            Ok(0) => {}
+            Err(error) if error.kind() == ErrorKind::ConnectionReset => {}
+            other => panic!("ingest without proof did not close the connection: {other:?}"),
+        }
+        assert!(matches!(
+            server.call("reader", Request::Progress),
+            Response::Progress { frontiers, .. } if frontiers.get("alpha").copied().unwrap_or(0) == 0
+        ));
+    }
+
+    assert!(matches!(
+        server.call("alpha", request),
+        Response::Committed { origin, through: 1, .. } if origin == "alpha"
+    ));
+    assert!(matches!(
+        server.call("alpha", Request::Read { origin: "alpha".into(), after: 0, through: 1, limit: 1 }),
+        Response::Rows { rows }
+            if rows.len() == 1 && rows[0].source_id == 1 && rows[0].raw == record
+    ));
+}
+
+#[test]
 fn authenticated_grant_uses_configured_scope_and_checks_request_mac() {
     let dir = tempfile::tempdir().unwrap();
     let server = Receiver::new(dir.path(), &["alpha", "beta"]);

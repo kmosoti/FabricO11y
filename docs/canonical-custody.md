@@ -38,6 +38,12 @@ original-byte reads for its origin. A reader can query only configured origins;
 reader credentials cannot ingest. Neither the query CLI nor MCP accepts arbitrary
 SQL, commands or file access.
 
+The native canonical listener uses framed TCP with a fresh challenge on each
+connection. The server requires proof of the configured credential and a MAC
+covering the request before dispatch. Application frames sent in place of the
+hello or proof are rejected. This profile has no session resumption or TLS
+0-RTT. An optional TLS terminator has its own transport policy.
+
 ## Connect multiple hosts
 
 1. Start local-only Spindle on each host and record the origin returned by
