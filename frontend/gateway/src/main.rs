@@ -544,6 +544,17 @@ mod tests {
                 .0,
             400
         );
+        for malformed in ["zz.00", "é.00", "00.zz", "00.é"] {
+            let mut changed = activity.clone();
+            changed["cursor"] = malformed.into();
+            assert_eq!(
+                request(&activity_socket, Some("https://example.test"), &changed)
+                    .await
+                    .0,
+                400,
+                "malformed cursor {malformed}"
+            );
+        }
         let (status, body) =
             request(&activity_socket, Some("https://example.test"), &activity).await;
         if status != 200 {
