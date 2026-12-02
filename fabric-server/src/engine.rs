@@ -922,10 +922,11 @@ impl Greptime {
     }
     fn decode_cursor(&self, token: &str) -> Result<Cursor, String> {
         let (payload, signature) = token.split_once('.').ok_or("invalid engine cursor")?;
-        let bytes = unhex(payload)?;
+        let bytes = unhex(payload).map_err(|_| "invalid engine hex")?;
         let mut mac = Hmac::<Sha256>::new_from_slice(&self.cursor_key).map_err(err)?;
         mac.update(&bytes);
-        mac.verify_slice(&unhex(signature)?)
+        let signature = unhex(signature).map_err(|_| "invalid engine hex")?;
+        mac.verify_slice(&signature)
             .map_err(|_| "invalid engine cursor signature")?;
         serde_json::from_slice(&bytes).map_err(err)
     }
