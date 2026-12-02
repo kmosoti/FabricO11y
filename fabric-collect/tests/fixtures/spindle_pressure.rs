@@ -193,7 +193,9 @@ fn assert_durable(
 fn hot_eviction_preserves_spindle_and_durable_projection() {
     let limit = ChildLimit::owned();
     let root = non_tmp_test_root();
-    let spindle_sock = root.path().join("spindle.sock");
+    let socket_dir = root.path().join("sock");
+    create_private_dir(&socket_dir);
+    let spindle_sock = socket_dir.join("spindle.sock");
     let spool = root.path().join("sp");
     let collector_data = root.path().join("cd");
     let collector_tmp = root.path().join("ct");
