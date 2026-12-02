@@ -544,7 +544,7 @@ mod tests {
                 .0,
             400
         );
-        for malformed in ["zz.00", "é.00", "00.zz", "00.é"] {
+        for malformed in ["invalid", "00.00", "zz.00", "é.00", "00.zz", "00.é"] {
             let mut changed = activity.clone();
             changed["cursor"] = malformed.into();
             assert_eq!(
