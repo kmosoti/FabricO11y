@@ -190,6 +190,11 @@ impl Fixture {
 }
 
 fn replace_mapping(control: &File, mapping: &Mapping) {
+    let prior: Mapping = read_record(control, MAPPING, Refusal::Authority)
+        .unwrap()
+        .unwrap();
+    assert!(mapping.generation > prior.generation);
+
     write_record(
         control,
         MAPPING,
@@ -305,10 +310,12 @@ fn hold_mapping_archive_and_audit_refusals_preserve_the_source() {
     let fixture = Fixture::new();
     fixture.restore();
     let mut mapping = fixture.mapping.clone();
+    mapping.generation += 1;
     mapping.binding = None;
     fixture.set_mapping(&mapping);
     assert_eq!(fixture.execute(), Err(Refusal::Mapping));
     fixture.assert_source();
+    mapping.generation += 1;
     mapping.binding = fixture.mapping.binding.clone();
     mapping.held = None;
     fixture.set_mapping(&mapping);
@@ -324,7 +331,11 @@ fn hold_mapping_archive_and_audit_refusals_preserve_the_source() {
     assert_eq!(fixture.execute(), Err(Refusal::Hold));
     fixture.assert_source();
 
-    fixture.set_mapping(&fixture.mapping);
+    mapping.generation += 1;
+    mapping.held = Some(false);
+    fixture.set_mapping(&mapping);
+    assert_eq!(fixture.execute(), Err(Refusal::Restore));
+    assert!(fixture.worker("restore").success());
     let archive_gate = exclusive(&roots.archive, "owner.lock", Refusal::Archive).unwrap();
     assert_eq!(fixture.execute(), Err(Refusal::Archive));
     drop(archive_gate);
