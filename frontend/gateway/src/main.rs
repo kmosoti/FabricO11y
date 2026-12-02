@@ -522,27 +522,27 @@ mod tests {
         activity["cursor"] = first["next_cursor"].clone();
         let mut changed = activity.clone();
         changed["operation"]["bucket_ns"] = "2000000000".into();
-        assert_ne!(
+        assert_eq!(
             request(&activity_socket, Some("https://example.test"), &changed)
                 .await
                 .0,
-            200
+            400
         );
         changed = activity.clone();
         changed["filter"]["end_ns"] = "3000000000".into();
-        assert_ne!(
+        assert_eq!(
             request(&activity_socket, Some("https://example.test"), &changed)
                 .await
                 .0,
-            200
+            400
         );
         changed = activity.clone();
         changed["snapshot"]["alpha"] = "1".into();
-        assert_ne!(
+        assert_eq!(
             request(&activity_socket, Some("https://example.test"), &changed)
                 .await
                 .0,
-            200
+            400
         );
         let (status, body) =
             request(&activity_socket, Some("https://example.test"), &activity).await;
