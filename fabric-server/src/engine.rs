@@ -1206,6 +1206,199 @@ mod tests {
         worker.join().unwrap();
     }
 
+    fn plan_fixture(listener: &std::net::TcpListener) -> Greptime {
+        Greptime {
+            endpoint: format!("http://{}/v1/sql", listener.local_addr().unwrap()),
+            http: Client::builder().no_proxy().build().unwrap(),
+            cursor_key: [7; 32],
+            auth_token: None,
+            authority: Arc::new(Mutex::new(Some("authority".into()))),
+        }
+    }
+
+    fn serve_prefix_sql(
+        listener: &std::net::TcpListener,
+        expected: &str,
+        columns: &[&str],
+        rows: &[&[&str]],
+    ) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpStream;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut stream: TcpStream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "no connection for {expected}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("fixture accept: {error}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut headers = String::new();
+        loop {
+            let read = reader.read_line(&mut headers).unwrap();
+            assert!(read > 0 && headers.len() <= 4096);
+            if headers.ends_with("\r\n\r\n") {
+                break;
+            }
+        }
+        assert!(headers.starts_with("POST /v1/sql HTTP/1.1\r\n"));
+        let length = headers
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+            .unwrap()
+            .1
+            .trim()
+            .parse::<usize>()
+            .unwrap();
+        assert!(length > 0 && length <= 4096);
+        let mut form = vec![0; length];
+        reader.read_exact(&mut form).unwrap();
+        let form = String::from_utf8(form).unwrap();
+        let url = reqwest::Url::parse(&format!("http://fixture.invalid/?{form}")).unwrap();
+        let mut fields = url.query_pairs();
+        let (name, sql) = fields.next().unwrap();
+        assert_eq!(name, "sql");
+        assert!(fields.next().is_none());
+        assert!(sql.starts_with(expected), "SQL {sql}");
+        let columns: Vec<_> = columns.iter().map(|name| json!({"name": name})).collect();
+        let body = json!({"code":0,"output":[{"records":{
+            "schema":{"column_schemas":columns},"rows":rows
+        }}]});
+        let body = body.to_string();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        println!("backend_sql={sql}");
+    }
+
+    #[test]
+    fn native_plan_checks_scan_budget_before_any_sql() {
+        use std::io::ErrorKind;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let engine = plan_fixture(&listener);
+        let frontiers = BTreeMap::from([("alpha".into(), 2), ("beta".into(), 2)]);
+        let mut request = QueryRequest {
+            version: API_VERSION,
+            query_id: "plan-scan-gate".into(),
+            authority: Some("authority".into()),
+            scope: vec!["alpha".into(), "beta".into()],
+            snapshot: BTreeMap::new(),
+            filter: Filter {
+                resource: Some("filter-does-not-discount-prefix".into()),
+                ..Filter::default()
+            },
+            operation: Operation::Capabilities,
+            budgets: Budgets {
+                scan_rows: 3,
+                timeout_ms: 1_000,
+                ..Budgets::default()
+            },
+            cursor: None,
+        };
+        let cancel = AtomicBool::new(false);
+        let preview = |request| {
+            engine.plan(
+                request,
+                frontiers.clone(),
+                &cancel,
+                Instant::now() + Duration::from_secs(5),
+            )
+        };
+
+        let rejected = preview(request.clone());
+        let over_budget_connected = match listener.accept() {
+            Ok(_) => true,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => false,
+            Err(error) => panic!("fixture accept: {error}"),
+        };
+        println!("over_budget_connected={over_budget_connected} result={rejected:?}");
+        assert!(
+            !over_budget_connected,
+            "over-budget native plan opened the backend"
+        );
+        assert_eq!(
+            rejected.unwrap_err(),
+            "scan budget exhausted; aggregate totals unavailable"
+        );
+
+        let mut empty = request.clone();
+        empty.scope.clear();
+        assert_eq!(
+            preview(empty).unwrap_err(),
+            "explicit bounded source scope required"
+        );
+        assert!(matches!(listener.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock));
+
+        let worker = std::thread::spawn(move || {
+            serve_prefix_sql(
+                &listener,
+                "SELECT CAST(COUNT(*)",
+                &["scanned", "checkpoint"],
+                &[&["4", "19"]],
+            );
+            serve_prefix_sql(
+                &listener,
+                "SELECT DISTINCT registry_name",
+                &["registry_name"],
+                &[&["fabrico11y/2"], &["fabrico11y/5"]],
+            );
+            assert!(
+                matches!(listener.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock)
+            );
+        });
+        request.budgets.scan_rows = 4;
+        request.budgets.timeout_ms = 5_000;
+        let plan = preview(request).unwrap();
+        worker.join().unwrap();
+        assert_eq!(plan.snapshot, frontiers);
+        assert_eq!(plan.estimated_scan_rows, 4);
+        assert_eq!(plan.projection.checkpoint, 19);
+        assert_eq!(plan.projection.frontiers, frontiers);
+        assert_eq!(plan.schemas, ["fabrico11y/2", "fabrico11y/5"]);
+        assert_eq!(plan.selected_segments, None);
+        assert_eq!(plan.budgets.scan_rows, 4);
+    }
+
+    #[test]
+    fn native_recovery_verifies_full_prefix_above_client_default() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let engine = plan_fixture(&listener);
+        let worker = std::thread::spawn(move || {
+            serve_prefix_sql(
+                &listener,
+                "SELECT CAST(COUNT(*)",
+                &["scanned", "checkpoint"],
+                &[&["1000001", "1000001"]],
+            );
+            assert!(
+                matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+            );
+        });
+        let prefix = u64::from(Budgets::default().scan_rows) + 1;
+        engine
+            .verify_frontiers(&BTreeMap::from([("alpha".into(), prefix)]))
+            .unwrap();
+        worker.join().unwrap();
+    }
+
     fn quoted_batch(maximal_fields: bool) -> Vec<CanonicalRow> {
         let (identity, resource, name, run) = if maximal_fields {
             (128, 256, 256, 128)
