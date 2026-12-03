@@ -505,7 +505,7 @@ authority boundaries.
 flowchart LR
     SETUP["Opt-in PWA setup"] -->|"explicit browser registration"| CACHE["Verified public assets"]
     CACHE --> DOM["Evidence desk · shared static views"]
-    DESKTOP["Opt-in Tauri package"] --> DOM
+    DESKTOP["Opt-in Tauri workspace"] --> DOM
     DOM --> CORE["Wasm · typed Rust reducer and pinned snapshot"]
     DOM -->|"desktop adapter"| IPC["Tauri · scoped native query"]
     IPC -->|"authenticated loopback"| CANONICAL
@@ -513,6 +513,12 @@ flowchart LR
     PROXY -->|"private Unix socket; same UID"| GATEWAY["Scoped read gateway"]
     GATEWAY -->|"authenticated loopback"| CANONICAL["Canonical query service"]
 ```
+
+The [desktop workspace](../frontend/desktop/README.md) embeds the same views and
+Wasm reducer. Its local main window can invoke one read command. The command
+uses the shared query policy and the typed client with a private native
+credential. One slot limits query execution and a separate slot covers the
+entire blocking credential read.
 
 The proxy and holder authentication are separately provisioned: the Unix
 socket trusts all processes with the gateway UID. Browser-supplied authority
@@ -523,7 +529,7 @@ from an explicit setup action. Its scoped worker verifies and caches public
 assets for one generation. Application queries flow through the owner-managed
 proxy. The optional [PWA archive](../frontend/pwa/README.md) has separate
 checksums in develop preflight. Installed mobile profiles, browser-managed quota,
-Tauri, and the external holder-authenticated deployment require further
+desktop release packages, and the external holder-authenticated deployment require further
 qualification. See the [public shell decision](../knowledge/decisions/D-0307-opt-in-public-shell.md).
 
 `cargo xtask architecture` checks locked root dependencies and the headless

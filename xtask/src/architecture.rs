@@ -222,6 +222,11 @@ pub fn check(root: &Path) -> Result<(), String> {
             &["fabric-ui-gateway-core"][..],
             &["fabric-ui-gateway-core"][..],
         ),
+        (
+            "frontend/desktop/Cargo.toml",
+            &["fabric-desktop"][..],
+            &["fabric-desktop"][..],
+        ),
     ] {
         let metadata: serde_json::Value = serde_json::from_str(&super::output(
             "cargo",

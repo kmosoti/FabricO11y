@@ -16,6 +16,8 @@ the authorized query gateway. Configure the authority and source scope in
 the desk. Results, the selected run and its recorded coverage come from the
 same Rust state machine used for native fixtures. The desktop-mode assets in
 `frontend/evidence-desk/dist-desktop/` use the native query command.
+Build and configure the [optional Fedora desktop workspace](desktop/README.md)
+to run those assets in Tauri.
 Install the optional [public PWA shell](pwa/README.md) separately.
 
 ## Portable application state

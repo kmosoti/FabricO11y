@@ -41,7 +41,9 @@ the locked normal and build dependency graph of the declared headless roots;
 it does not establish frontend package behavior or all target closures.
 
 The shared core uses versioned operation DTOs and a transport-free port from
-the authorized backend contracts. Browser and desktop adapters do not grant
+the authorized backend contracts. The desktop build has its own lockfile and
+its workspace dependencies are checked without building WebKit in headless CI.
+Browser and desktop adapters do not grant
 permissions or infer trusted identity from caller-supplied fields. They rely on
 backend authorization and adapter-established identity. `fabric-client`'s
 native `cli` feature is not a browser transport. The shared frontend core and

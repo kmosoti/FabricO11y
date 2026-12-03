@@ -11,10 +11,12 @@ use fabric::canonical::{
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::process::Command;
+use tokio::sync::Semaphore;
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CREDENTIAL_FILE_BYTES: u64 = 4096;
@@ -29,7 +31,7 @@ pub struct FabricQueryClient {
     endpoint: String,
     credential_file: PathBuf,
     direct_socket: bool,
-    private_credential_file: bool,
+    private_credential_read: Option<Arc<Semaphore>>,
 }
 
 impl std::fmt::Debug for FabricQueryClient {
@@ -39,7 +41,10 @@ impl std::fmt::Debug for FabricQueryClient {
             .field("endpoint", &self.endpoint)
             .field("credential_file", &self.credential_file)
             .field("direct_socket", &self.direct_socket)
-            .field("private_credential_file", &self.private_credential_file)
+            .field(
+                "private_credential_file",
+                &self.private_credential_read.is_some(),
+            )
             .finish()
     }
 }
@@ -54,7 +59,7 @@ impl FabricQueryClient {
             endpoint: endpoint.into(),
             credential_file: credential_file.into(),
             direct_socket: true,
-            private_credential_file: false,
+            private_credential_read: None,
         }
     }
 
@@ -70,7 +75,7 @@ impl FabricQueryClient {
             endpoint: endpoint.into(),
             credential_file: credential_file.into(),
             direct_socket: false,
-            private_credential_file: false,
+            private_credential_read: None,
         }
     }
 
@@ -83,17 +88,23 @@ impl FabricQueryClient {
 
     /// Require private permissions on the same descriptor that supplies the
     /// direct authentication credential. CLI fallback is disabled under this
-    /// policy because the child would independently reopen the path.
+    /// policy because the child would independently reopen the path. The
+    /// client and its clones share one slot for the blocking credential read.
     #[must_use]
     pub fn with_private_credential_file(mut self, required: bool) -> Self {
-        self.private_credential_file = required;
+        if required {
+            self.private_credential_read
+                .get_or_insert_with(|| Arc::new(Semaphore::new(1)));
+        } else {
+            self.private_credential_read = None;
+        }
         self
     }
 
     /// Returns `true` when either direct loopback transport or `fabric-query` is available.
     #[must_use]
     pub fn is_available(&self) -> bool {
-        (!self.private_credential_file && self.bin_path.is_some())
+        (self.private_credential_read.is_none() && self.bin_path.is_some())
             || (self.direct_socket
                 && self
                     .endpoint
@@ -249,7 +260,7 @@ impl FabricQueryClient {
         validate_plan_response(expected, response)
     }
     async fn invoke_plan(&self, command: &str, input: &[u8]) -> Result<CanonicalResponse, String> {
-        if self.private_credential_file {
+        if self.private_credential_read.is_some() {
             return Err("private credential policy requires direct transport".into());
         }
         let bin = self
@@ -417,9 +428,20 @@ impl FabricQueryClient {
 
     async fn read_validated_credential(&self) -> Result<String, String> {
         let path = self.credential_file.clone();
-        let require_private = self.private_credential_file;
+        let permit = self
+            .private_credential_read
+            .clone()
+            .map(Semaphore::try_acquire_owned)
+            .transpose()
+            .map_err(|_| "credential file read in progress".to_owned())?;
         tokio::task::spawn_blocking(move || {
-            fabric::query::read_credential_fd(&path, require_private, MAX_CREDENTIAL_FILE_BYTES)
+            let result = fabric::query::read_credential_fd(
+                &path,
+                permit.is_some(),
+                MAX_CREDENTIAL_FILE_BYTES,
+            );
+            drop(permit);
+            result
         })
         .await
         .map_err(|e| format!("credential file task error: {e}"))?
@@ -430,7 +452,7 @@ impl FabricQueryClient {
         args: &[&str],
         timeout: Duration,
     ) -> Result<serde_json::Value, String> {
-        if self.private_credential_file {
+        if self.private_credential_read.is_some() {
             return Err("private credential policy requires direct transport".into());
         }
         let Some(bin) = &self.bin_path else {
@@ -543,6 +565,54 @@ mod tests {
             Some(OsStr::new("/data/fabrico11y/reader.token"))
         )));
         assert!(envs.contains(&(OsStr::new("FABRIC_CREDENTIAL"), None)));
+    }
+
+    #[test]
+    fn cancelled_private_read_keeps_its_slot_until_the_worker_finishes() {
+        use std::{future::Future, task::Poll};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (started, worker_started) = tokio::sync::oneshot::channel();
+            let (release, blocked) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = blocked.recv();
+            });
+            worker_started.await.unwrap();
+
+            let client = FabricQueryClient::with_bin(None, "127.0.0.1:1", PathBuf::new())
+                .with_private_credential_file(true);
+            let mut read = Box::pin(client.read_validated_credential());
+            std::future::poll_fn(|context| {
+                assert!(read.as_mut().poll(context).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            drop(read);
+
+            let next = client.clone();
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), next.read_validated_credential())
+                    .await
+                    .expect("second read queued behind the cancelled caller")
+                    .unwrap_err(),
+                "credential file read in progress"
+            );
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                client.private_credential_read.as_ref().unwrap().acquire(),
+            )
+            .await
+            .expect("finished read did not return its slot")
+            .unwrap();
+        });
     }
 
     #[tokio::test]
