@@ -155,6 +155,17 @@ async function wait(fn, ms=10000) { const end=Date.now()+ms; let last; while(Dat
     await wait(()=>js("return document.activeElement.id==='results-heading'"));
     const pairs=await js("return Object.fromEntries([...document.querySelectorAll('main section dl')].flatMap(d=>[...d.querySelectorAll('dt')].map(x=>[x.textContent,x.nextElementSibling.textContent])))");
     assert.equal(pairs.Observations,'1'); assert.equal(pairs['Minimum (ns)'],'5'); assert.equal(pairs['Exact mean (ns)'],'5 / 1');
+    const columns = () => js("return getComputedStyle(document.querySelector('.desk')).gridTemplateColumns.split(' ').length");
+    assert.equal(await columns(), 3);
+    await cmd('POST', '/goog/cdp/execute', {
+      cmd: 'Emulation.setDeviceMetricsOverride',
+      params: {width:900, height:850, deviceScaleFactor:1, mobile:false},
+    });
+    assert.equal(await columns(), 1);
+    assert.ok(await js('return document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1'));
+    assert.ok(await js("return document.querySelector('.coverage').textContent.includes('gap-1')"));
+    await cmd('POST', '/goog/cdp/execute', {cmd:'Emulation.clearDeviceMetricsOverride', params:{}});
+    assert.equal(await columns(), 3);
     const back=await find('.summary .section-title button'); await keys(back,'\uE007'); await wait(async()=>requests.at(-1)?.operation?.operation==='list_runs' && await status()==='Results ready');
     assert.deepEqual(requests.at(-1).snapshot,{alpha:'3'}); await wait(()=>js("return document.activeElement.id==='selected-run'"));
     // Window dimensions do not guarantee content viewport width in headless Chrome.

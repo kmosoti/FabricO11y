@@ -22,6 +22,7 @@ header {
   margin: 0 0.8rem;
 }
 main {
+  container-type: inline-size;
   max-width: 1500px;
   margin: auto;
   padding: 1.8rem 2rem;
@@ -203,9 +204,14 @@ code {
   header {
     padding: 1rem 1.25rem;
   }
+  .intro h1 {
+    font-size: 1.5rem;
+  }
+}
+/* Three minimum-width tracks (830px) plus two 24px gaps. */
+@container (width < 878px) {
   .desk {
-    grid-template-columns: 1fr;
-    gap: 1.5rem;
+    grid-template-columns: minmax(0, 1fr);
   }
   .summary,
   .coverage {
@@ -216,9 +222,6 @@ code {
   }
   .coverage {
     border-top: 3px solid var(--desk-coverage-rule);
-  }
-  .intro h1 {
-    font-size: 1.5rem;
   }
 }
 .row[aria-current="true"] {
