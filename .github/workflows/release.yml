@@ -121,15 +121,20 @@ jobs:
           esac
           export SOURCE_DATE_EPOCH
           SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          rpm_build_host=fabrico11y-build.invalid
           cargo fetch --locked
           git archive --format=tar --prefix="fabrico11y-${pkg_ver}-${alpha_tag}/" HEAD | gzip > "$HOME/rpmbuild/SOURCES/fabrico11y-${pkg_ver}-${alpha_tag}.tar.gz"
           rpmbuild -ba --nodeps \
             --define "_pkg_ver ${pkg_ver}" \
             --define "_alpha_tag ${alpha_tag}" \
             --define "_alpha_rel ${alpha_rel}" \
+            --define "use_source_date_epoch_as_buildtime 1" \
+            --define "_buildhost $rpm_build_host" \
             packaging/rpm/fabrico11y.spec
           mkdir -p dist-rpm
           cp -v "$HOME/rpmbuild/RPMS/x86_64/"*.rpm dist-rpm/
+          metadata=$(rpm -qp --qf '%{BUILDTIME} %{BUILDHOST}' dist-rpm/*.rpm)
+          test "$metadata" = "$SOURCE_DATE_EPOCH $rpm_build_host"
           rpm -qip dist-rpm/*.rpm
           rpm -qlp dist-rpm/*.rpm
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

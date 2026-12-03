@@ -10,10 +10,17 @@ Install `rpm-build`, `systemd-rpm-macros`, Rust 1.100.1, GCC, `pkgconf-pkg-confi
 export TMPDIR=/path/on/disk/tmp CARGO_BUILD_TARGET_DIR=/path/on/disk/cargo-target
 mkdir -p "$TMPDIR" "$CARGO_BUILD_TARGET_DIR" "$HOME/rpmbuild"/{SOURCES,RPMS,SRPMS,BUILD,BUILDROOT,SPECS}
 git archive --format=tar --prefix=fabrico11y-0.2.0-rc.1/ "$CANDIDATE_COMMIT" | gzip > "$HOME/rpmbuild/SOURCES/fabrico11y-0.2.0-rc.1.tar.gz"
-rpmbuild -ba packaging/rpm/fabrico11y.spec
+SOURCE_DATE_EPOCH=$(git show -s --format=%ct "$CANDIDATE_COMMIT")
+export SOURCE_DATE_EPOCH
+rpmbuild -ba \
+  --define 'use_source_date_epoch_as_buildtime 1' \
+  --define '_buildhost fabrico11y-build.invalid' \
+  packaging/rpm/fabrico11y.spec
 ```
 
-Use the exact committed candidate for the archive and spec. If Rust is provided by rustup instead of RPM packages, RPM cannot verify its build dependencies; after checking them separately, pass `--nodeps` to `rpmbuild`. Record its revision, Fedora version, Rust version, RPM hashes and signature verification along with test results. `--offline` does not vendor dependencies into the source RPM.
+Use the exact committed candidate for the archive and spec. The RPM header
+records the source commit's timestamp and a fixed build host label. The
+release attestation records the build provenance. If Rust is provided by rustup instead of RPM packages, RPM cannot verify its build dependencies; after checking them separately, pass `--nodeps` to `rpmbuild`. Record its revision, Fedora version, Rust version, RPM hashes and signature verification along with test results. `--offline` does not vendor dependencies into the source RPM.
 
 ## Configure a fresh rootless instance
 
