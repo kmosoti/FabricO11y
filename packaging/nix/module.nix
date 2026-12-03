@@ -365,12 +365,18 @@ in
     systemd.sockets = lib.mkIf proxyEnabled {
       fabrico11y-remote-proxy = {
         description = "FabricO11y ${proxy.role} proxy socket";
-        wantedBy = [ "sockets.target" ];
+        # The ingress waits for networking, whose service may start after sockets.target.
+        wantedBy = [ (if isIngress then "multi-user.target" else "sockets.target") ];
+        unitConfig = lib.optionalAttrs isIngress { DefaultDependencies = false; };
         wants = lib.optionals isIngress [ "network-online.target" ];
+        requires = lib.optionals isIngress [ "sysinit.target" ];
         after = lib.optionals isIngress [
+          "sysinit.target"
           "network-online.target"
           "systemd-networkd.service"
         ];
+        before = lib.optionals isIngress [ "shutdown.target" ];
+        conflicts = lib.optionals isIngress [ "shutdown.target" ];
         listenStreams = [ (if isIngress then remoteListenStream else localListenStream) ];
         socketConfig = {
           NoDelay = true;

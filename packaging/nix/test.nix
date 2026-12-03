@@ -165,6 +165,17 @@ pkgs.testers.runNixOSTest {
     machine.succeed(as_fabric("systemctl --user is-active fabric-server.service"))
     assert_slice("fabric-server.service")
     machine.wait_for_unit("fabrico11y-remote-proxy.socket")
+    proxy_socket = "fabrico11y-remote-proxy.socket"
+    def proxy_unit_dependencies(property_name):
+        return machine.succeed(
+            f"systemctl show -p {property_name} --value {proxy_socket}"
+        ).split()
+
+    assert {"network-online.target", "sysinit.target"} <= set(proxy_unit_dependencies("After"))
+    assert "sysinit.target" in proxy_unit_dependencies("Requires")
+    assert "shutdown.target" in proxy_unit_dependencies("Before")
+    assert "shutdown.target" in proxy_unit_dependencies("Conflicts")
+    assert "sockets.target" not in proxy_unit_dependencies("Before")
     proxy_socket_listen = machine.succeed(
         "systemctl show -p Listen --value fabrico11y-remote-proxy.socket"
     ).strip()
@@ -257,7 +268,7 @@ pkgs.testers.runNixOSTest {
         assert pid > 0, unit
         rss = int(machine.succeed(f"awk '/^VmRSS:/ {{ print $2 }}' /proc/{pid}/status"))
         fds = int(machine.succeed(f"ls -1 /proc/{pid}/fd | wc -l"))
-        assert rss > 0 and fds > 0, unit
+        assert 0 < rss < 100 * 1024 and 0 < fds < 64, (unit, rss, fds)
         machine.log(f"{unit} after receiver catch-up: RSS {rss} KiB, {fds} open FDs")
 
     machine.succeed(as_fabric("systemctl --user stop fabric-daemon.service spindle.service fabric-server.service"))
