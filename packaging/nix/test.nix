@@ -235,7 +235,7 @@ pkgs.testers.runNixOSTest {
         assert projected["origin"] == origin and projected["authority"] == authority, projected
 
     assert_canonical(receipt)
-    machine.succeed(as_fabric("systemctl --user mask --runtime --now fabric-server.service"))
+    machine.succeed(as_fabric("systemctl --user mask --now fabric-server.service"))
     assert machine.succeed(as_fabric(
         "systemctl --user show -p LoadState --value fabric-server.service"
     )).strip() == "masked"
@@ -248,7 +248,7 @@ pkgs.testers.runNixOSTest {
     assert submit(outage_request) == outage_receipt
     assert assert_record(outage_run) == outage_record
     machine.fail(as_fabric(f"{connection} fabric-query progress"))
-    machine.succeed(as_fabric("systemctl --user unmask --runtime fabric-server.service"))
+    machine.succeed(as_fabric("systemctl --user unmask fabric-server.service"))
     machine.succeed(as_fabric("systemctl --user start fabric-server.service"))
     assert_canonical(outage_receipt)
 
