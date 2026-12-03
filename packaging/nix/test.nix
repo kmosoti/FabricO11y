@@ -160,6 +160,8 @@ pkgs.testers.runNixOSTest {
     machine.succeed(as_fabric(
         f"umask 077; printf '%s\n' {shlex.quote(server_config)} > {state}/server.toml"
     ))
+    # NixOS activation snapshots the active targets before changing their dependencies.
+    machine.wait_until_succeeds("systemctl is-active multi-user.target", timeout=deadline)
     machine.succeed("/run/booted-system/specialisation/canonical/bin/switch-to-configuration test")
     machine.succeed(as_fabric("systemctl --user daemon-reload"))
     machine.succeed(as_fabric("systemctl --user restart spindle.service fabric-daemon.service"))
