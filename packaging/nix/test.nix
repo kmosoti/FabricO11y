@@ -59,6 +59,7 @@ pkgs.testers.runNixOSTest {
     };
 
   testScript = ''
+    ${pkgs.lib.optionalString (stateVersion == "26.11") "from datetime import timedelta"}
     import json
     import shlex
     import time
@@ -74,7 +75,7 @@ pkgs.testers.runNixOSTest {
     socket = "/run/user/1000/spindle/spindle.sock"
     fabric = f"fabric --data-dir {state}/collector --tmp-dir {state}/scratch"
     local_ready = f"{fabric} production-ready --spindle-socket {socket} --json"
-    deadline = 90
+    deadline = ${if stateVersion == "26.11" then "timedelta(seconds=90)" else "90"}
     observer = "systemctl --user --machine=observer@"
 
     machine.start()
@@ -96,40 +97,44 @@ pkgs.testers.runNixOSTest {
     origin = json.loads(machine.succeed(as_fabric(f"spindle status {socket}")))["status"]["origin"]
     run_id = "f404b128-2c19-412f-bcd0-823f9c1f1b31"
     report_id = "edd65cef-e5aa-4f95-8ae6-6b30f9edb662"
-    record = json.dumps({
-        "command": "record",
-        "report_id": report_id,
-        "context": {"run_id": run_id},
-        "timestamp_ns": time.time_ns(),
-        "data": {
-            "kind": "agent_run", "agent": "nixos-smoke", "run_id": run_id,
-            "duration_ns": 1000, "status": "ok",
-        },
-    })
-    send_report = as_fabric(
-        f"printf '%s\n' {shlex.quote(record)} | "
-        f"fabric-adapter {socket} nixos-smoke --batch-outbox {state}/outbox"
-    )
+    def submission(run, report):
+        record = json.dumps({
+            "command": "record",
+            "report_id": report,
+            "context": {"run_id": run},
+            "timestamp_ns": time.time_ns(),
+            "data": {
+                "kind": "agent_run", "agent": "nixos-smoke", "run_id": run,
+                "duration_ns": 1000, "status": "ok",
+            },
+        })
+        command = as_fabric(
+            f"printf '%s\n' {shlex.quote(record)} | "
+            f"fabric-adapter {socket} nixos-smoke --batch-outbox {state}/outbox"
+        )
+        return command, report
 
-    def submit():
-        first_reply, *_ = machine.succeed(send_report).splitlines()
+    def submit(request):
+        command, report = request
+        first_reply, *_ = machine.succeed(command).splitlines()
         reply = json.loads(first_reply)
-        assert reply.get("report_id") == report_id and reply.get("receipt"), reply
+        assert reply.get("report_id") == report and reply.get("receipt"), reply
         return reply["receipt"]
 
-    def assert_record():
+    def assert_record(run):
         records = machine.succeed(as_fabric(f"spindle export {socket}")).splitlines()
-        matching = [row for row in records if json.loads(row)["data"].get("run_id") == run_id]
+        matching = [row for row in records if json.loads(row)["data"].get("run_id") == run]
         assert len(matching) == 1, matching
         return matching[0]
 
-    receipt = submit()
-    stored = assert_record()
+    request = submission(run_id, report_id)
+    receipt = submit(request)
+    stored = assert_record(run_id)
     assert json.loads(stored)["identity"] == receipt["identity"]
     machine.succeed(as_fabric("systemctl --user restart spindle.service fabric-daemon.service"))
     machine.wait_until_succeeds(as_fabric(local_ready), timeout=deadline)
-    assert submit() == receipt
-    assert assert_record() == stored
+    assert submit(request) == receipt
+    assert assert_record(run_id) == stored
 
     # Enroll the existing local origin in the optional receiver using private VM fixtures.
     endpoint = "127.0.0.1:17440"
@@ -219,14 +224,26 @@ pkgs.testers.runNixOSTest {
     production = f"{local_ready} --require-canonical {receiver}"
     ready = json.loads(machine.wait_until_succeeds(as_fabric(production), timeout=deadline))["data"]
     assert ready["canonical_authority"] == authority
-    projected = json.loads(machine.wait_until_succeeds(as_fabric(
-        f"printf '%s\n' {shlex.quote(json.dumps(receipt))} | "
-        f"{fabric} projection-ready --target canonical --authority {shlex.quote(authority)} "
-        f"--origin {shlex.quote(origin)} --receipt - --wait 15s --json {receiver}"
-    ), timeout=deadline))["data"]
-    assert projected["status"] == "visible", projected
-    assert projected["record_id"] == receipt["id"] and projected["identity"] == receipt["identity"], projected
-    assert projected["origin"] == origin and projected["authority"] == authority, projected
+    def assert_canonical(receipt):
+        projected = json.loads(machine.wait_until_succeeds(as_fabric(
+            f"printf '%s\n' {shlex.quote(json.dumps(receipt))} | "
+            f"{fabric} projection-ready --target canonical --authority {shlex.quote(authority)} "
+            f"--origin {shlex.quote(origin)} --receipt - --wait 15s --json {receiver}"
+        ), timeout=deadline))["data"]
+        assert projected["status"] == "visible", projected
+        assert projected["record_id"] == receipt["id"] and projected["identity"] == receipt["identity"], projected
+        assert projected["origin"] == origin and projected["authority"] == authority, projected
+
+    assert_canonical(receipt)
+    machine.succeed(as_fabric("systemctl --user stop fabric-server.service"))
+    machine.fail(as_fabric(f"{connection} fabric-query progress"))
+    outage_run = "63eaf90d-a052-47e9-95b0-a5fb0222fea3"
+    outage_request = submission(outage_run, "c1790499-10f7-4beb-aceb-b21cb88e8c67")
+    outage_receipt = submit(outage_request)
+    assert json.loads(assert_record(outage_run))["identity"] == outage_receipt["identity"]
+    assert submit(outage_request) == outage_receipt
+    machine.succeed(as_fabric("systemctl --user start fabric-server.service"))
+    assert_canonical(outage_receipt)
 
     machine.succeed(as_fabric("systemctl --user stop fabric-daemon.service spindle.service fabric-server.service"))
     machine.succeed(f"test -d {state}/spindle && test -d {state}/canonical && test -d {state}/projection")
