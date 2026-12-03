@@ -37,7 +37,11 @@ necessary. Keep the main review, required checks and deployment gate active.
    archives for the SolidJS Evidence desk with the optimized Rust/Wasm reducer.
    The browser smoke loads the extracted web archive. The PWA assembly verifies
    its input against those same web assets. Each archive includes checksums,
-   source and lockfile metadata, and the project license. These archives carry
+   source and lockfile metadata, and the project license. To reproduce the
+   archive, use the recorded Cargo workspace path inside the build environment.
+   Cargo uses the paths of dependencies outside that workspace when it derives
+   crate identities. The Wasm compiler remaps source paths that appear in the
+   compiled module. These archives carry
    public assets. Deploy the gateway, service and holder authentication
    separately. Browser lifecycle, mobile and authenticated deployment have
    their own qualification steps. Review dependency licenses and advisories

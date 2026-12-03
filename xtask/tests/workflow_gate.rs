@@ -392,6 +392,11 @@ fn release_workflow_and_deb_packaging_enforce_glibc_slsa_and_pins() {
         .unwrap();
     assert!(web_archive.contains("--arg rust \"$product_rust\""));
     assert!(pwa_archive.contains("--arg rust \"$FABRIC_PRODUCT_RUST\""));
+    assert!(web_archive.contains("--remap-path-prefix=$PWD=/fabric-source"));
+    for archive in [web_archive, pwa_archive] {
+        assert!(archive.contains("--arg cargo_workspace \"$FABRIC_WEB_CARGO_WORKSPACE\""));
+        assert!(archive.contains("cargo_workspace:$cargo_workspace"));
+    }
     assert!(!web_job.contains("frontend/fabric-ui-dom"));
     assert!(!web_job.contains("trunk build"));
     assert!(
