@@ -2,9 +2,9 @@
 
 The FabricO11y flake builds six executables for `x86_64-linux` using Rust
 1.100.1 and the repository's Cargo lockfile. Run these commands from the
-release checkout or use `github:kmosoti/FabricO11y/v0.1.0-alpha.3` as the
-flake reference. Alpha.3 uses the stable NixOS 26.05 package set.
-`fabrico11y` and `fabrico11y-26_05` select the same package and app.
+release checkout. `fabrico11y` and `fabrico11y-26_05` select the NixOS 26.05
+package and app. `fabrico11y-26_11` selects the separately locked NixOS
+26.11 outputs.
 
 ```sh
 nix build .#fabrico11y --no-link
@@ -20,9 +20,10 @@ services on Linux. Packaged TOML examples are in
 
 ## NixOS user services
 
-Point `inputs.fabrico11y` at the published FabricO11y tag. On a NixOS 26.05
-host, add `inputs.fabrico11y.nixosModules.fabrico11y` to the host's `modules`
-list. The `fabrico11y-26_05` module name is an alias.
+Point `inputs.fabrico11y` at the published FabricO11y tag. On NixOS 26.05,
+add `inputs.fabrico11y.nixosModules.fabrico11y` to the host's `modules`
+list. On NixOS 26.11, select
+`inputs.fabrico11y.nixosModules.fabrico11y-26_11`.
 
 ```nix
 {
@@ -79,12 +80,13 @@ store backup.
 
 ## Release qualification
 
-The VM check builds the package from the release candidate with the locked
-stable NixOS 26.05 input and exercises the NixOS module.
+Each VM check builds the package with the corresponding locked NixOS
+input and exercises the matching module.
 
 ```sh
 nix flake check --no-build
 nix build --no-link .#checks.x86_64-linux.nixos
+nix build --no-link .#checks.x86_64-linux.nixos-26_11
 ```
 
 ## Loopback-preserving remote proxy (private IPv6 / WireGuard mesh)
@@ -100,7 +102,9 @@ interfaces, enable `services.fabrico11y.remoteProxy`:
   `systemd.sockets.fabrico11y-remote-proxy` binds the mesh socket (with
   `FreeBind = true`) and `systemd-socket-proxyd` forwards to unbracketed
   `::1:17440` (required because `systemd-socket-proxyd` splits `HOST:PORT` on
-  the final colon without stripping brackets).
+  the final colon without stripping brackets). The ingress socket starts in
+  `multi-user.target` after `network-online.target`. The ingress socket applies
+  the configured address filter before passing the connection to the proxy.
 - **Forwarding node (`role = "egress"`):** Keep `serverConfigFile = null`, set
   `remoteProxy.enable = true`, and point `remoteProxy.remoteEndpoint` at the
   receiver's mesh address. Spindle forwards to `[::1]:17440`, and

@@ -744,3 +744,13 @@ date = 2026-12-02
 added_by = "agent"
 human_ratified = false
 related = ["D-0410"]
+
+[[records]]
+id = "O-0193"
+source_path = "knowledge/observations/O-0193-nixos-ingress-ordering.md"
+title = "NixOS ingress ordering"
+type = "observation"
+status = "observed"
+date = 2026-12-03
+added_by = "agent"
+human_ratified = false
