@@ -235,15 +235,30 @@ pkgs.testers.runNixOSTest {
         assert projected["origin"] == origin and projected["authority"] == authority, projected
 
     assert_canonical(receipt)
-    machine.succeed(as_fabric("systemctl --user stop fabric-server.service"))
+    machine.succeed(as_fabric("systemctl --user mask --runtime --now fabric-server.service"))
+    assert machine.succeed(as_fabric(
+        "systemctl --user show -p LoadState --value fabric-server.service"
+    )).strip() == "masked"
     machine.fail(as_fabric(f"{connection} fabric-query progress"))
     outage_run = "63eaf90d-a052-47e9-95b0-a5fb0222fea3"
     outage_request = submission(outage_run, "c1790499-10f7-4beb-aceb-b21cb88e8c67")
     outage_receipt = submit(outage_request)
-    assert json.loads(assert_record(outage_run))["identity"] == outage_receipt["identity"]
+    outage_record = assert_record(outage_run)
+    assert json.loads(outage_record)["identity"] == outage_receipt["identity"]
     assert submit(outage_request) == outage_receipt
+    assert assert_record(outage_run) == outage_record
+    machine.fail(as_fabric(f"{connection} fabric-query progress"))
+    machine.succeed(as_fabric("systemctl --user unmask --runtime fabric-server.service"))
     machine.succeed(as_fabric("systemctl --user start fabric-server.service"))
     assert_canonical(outage_receipt)
+
+    for unit in ("spindle.service", "fabric-daemon.service", "fabric-server.service"):
+        pid = int(machine.succeed(as_fabric(f"systemctl --user show -p MainPID --value {unit}")))
+        assert pid > 0, unit
+        rss = int(machine.succeed(f"awk '/^VmRSS:/ {{ print $2 }}' /proc/{pid}/status"))
+        fds = int(machine.succeed(f"ls -1 /proc/{pid}/fd | wc -l"))
+        assert rss > 0 and fds > 0, unit
+        machine.log(f"{unit} after receiver catch-up: RSS {rss} KiB, {fds} open FDs")
 
     machine.succeed(as_fabric("systemctl --user stop fabric-daemon.service spindle.service fabric-server.service"))
     machine.succeed(f"test -d {state}/spindle && test -d {state}/canonical && test -d {state}/projection")
