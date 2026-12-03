@@ -277,6 +277,9 @@ jobs:
           "$tools/bin/wasm-opt" --version | grep -F 'version 131'
           export PATH="$tools/bin:$PATH"
           export RUSTUP_TOOLCHAIN="$product_rust"
+          export FABRIC_WEB_CARGO_WORKSPACE="$PWD/frontend"
+          export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--remap-path-prefix=$PWD=/fabric-source --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry/src=/cargo/registry"
+          printf 'FABRIC_WEB_CARGO_WORKSPACE=%s\n' "$FABRIC_WEB_CARGO_WORKSPACE" >> "$GITHUB_ENV"
           cargo fetch --locked --manifest-path frontend/Cargo.toml
           export CARGO_TARGET_DIR="$RUNNER_TEMP/web-cargo"
           export CARGO_BUILD_TARGET_DIR="$CARGO_TARGET_DIR"
@@ -299,7 +302,8 @@ jobs:
           gateway_lock=$(sha256sum frontend/gateway/Cargo.lock | cut -d' ' -f1)
           jq -n --arg commit "$GITHUB_SHA" --arg tree "$SOURCE_TREE" --arg tag "$RELEASE_TAG" \
             --arg rust "$product_rust" --arg npm_lock_sha256 "$npm_lock" --arg frontend_lock_sha256 "$frontend_lock" --arg gateway_lock_sha256 "$gateway_lock" \
-            '{schema:"fabrico11y.web.preflight.v2",commit:$commit,tree:$tree,tag:$tag,frontend_lock_sha256:$frontend_lock_sha256,gateway_lock_sha256:$gateway_lock_sha256,rust:$rust,npm_lock_sha256:$npm_lock_sha256,node:"26.13.1",renderer:"SolidJS",wasm_opt:"version_131",build:"release; wasm-opt Oz",profile:"static preflight only"}' > "$stage/MANIFEST.json"
+            --arg cargo_workspace "$FABRIC_WEB_CARGO_WORKSPACE" \
+            '{schema:"fabrico11y.web.preflight.v2",commit:$commit,tree:$tree,tag:$tag,frontend_lock_sha256:$frontend_lock_sha256,gateway_lock_sha256:$gateway_lock_sha256,rust:$rust,npm_lock_sha256:$npm_lock_sha256,node:"26.13.1",renderer:"SolidJS",wasm_opt:"version_131",cargo_workspace:$cargo_workspace,build:"release; wasm-opt Oz",profile:"static preflight only"}' > "$stage/MANIFEST.json"
           printf '%s\n' 'Static web preflight only. No service, gateway or authentication is included.' > "$stage/README.txt"
           archive="web-preflight/$prefix.tar.gz"
           tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$RUNNER_TEMP/web-stage" -cf - "$prefix" | gzip -n > "$archive"
@@ -364,7 +368,8 @@ jobs:
           frontend_lock=$(sha256sum frontend/Cargo.lock | cut -d' ' -f1)
           jq -n --arg commit "$GITHUB_SHA" --arg tree "$SOURCE_TREE" --arg tag "$RELEASE_TAG" \
             --arg rust "$FABRIC_PRODUCT_RUST" --arg npm_lock_sha256 "$npm_lock" --arg frontend_lock_sha256 "$frontend_lock" --arg generation "$(jq -er .generation "$stage/pwa/build.json")" \
-            '{schema:"fabrico11y.pwa.preflight.v2",commit:$commit,tree:$tree,tag:$tag,frontend_lock_sha256:$frontend_lock_sha256,generation:$generation,rust:$rust,npm_lock_sha256:$npm_lock_sha256,node:"26.13.1",renderer:"SolidJS",wasm_opt:"version_131",build:"release; wasm-opt Oz",profile:"optional PWA static preflight only"}' > "$stage/MANIFEST.json"
+            --arg cargo_workspace "$FABRIC_WEB_CARGO_WORKSPACE" \
+            '{schema:"fabrico11y.pwa.preflight.v2",commit:$commit,tree:$tree,tag:$tag,frontend_lock_sha256:$frontend_lock_sha256,generation:$generation,rust:$rust,npm_lock_sha256:$npm_lock_sha256,node:"26.13.1",renderer:"SolidJS",wasm_opt:"version_131",cargo_workspace:$cargo_workspace,build:"release; wasm-opt Oz",profile:"optional PWA static preflight only"}' > "$stage/MANIFEST.json"
           (cd "$stage" && find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS && sha256sum --check --strict SHA256SUMS)
           test -z "$(find "$stage" ! -type d ! -type f -print -quit)"
           test "$(find "$stage" -type f | wc -l)" -eq 16
