@@ -30,3 +30,7 @@ sources and validates the response. It reads the credential from an owned,
 private regular file when it connects. Cancelling in the window discards the
 result. A native read already in progress retains its single permit until it
 finishes or its query deadline expires.
+
+The private credential reader keeps its own slot until the file read returns,
+including after the query deadline. Tauri decodes the IPC envelope before the
+native command checks the 256 KiB limit on the typed query.

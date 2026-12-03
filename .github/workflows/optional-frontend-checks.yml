@@ -111,3 +111,14 @@ jobs:
           node frontend/pwa/vite-package-test.cjs
           node frontend/pwa/assemble.cjs "$PWD/frontend/evidence-desk/dist" "$RUNNER_TEMP/evidence-desk-pwa"
           node frontend/pwa/verify-package.cjs "$RUNNER_TEMP/evidence-desk-pwa" "$PWD/frontend/evidence-desk/dist"
+      - name: Build and test the optional native desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          export TMPDIR="$RUNNER_TEMP"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/evidence-desktop-native"
+          export CARGO_BUILD_TARGET_DIR="$CARGO_TARGET_DIR"
+          sudo env TMPDIR="$TMPDIR" apt-get update
+          sudo env TMPDIR="$TMPDIR" apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev libdbus-1-dev
+          pkg-config --modversion gtk+-3.0 webkit2gtk-4.1 dbus-1
+          cargo test --locked --release --manifest-path frontend/desktop/Cargo.toml
