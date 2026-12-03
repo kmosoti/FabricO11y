@@ -225,7 +225,6 @@ pkgs.testers.runNixOSTest {
     for peer in (allowed, refused):
         machine.succeed(f"ip -6 route get {mesh_addresses[0]} from {peer}")
     peer_check = """
-    import errno
     import socket
     import sys
 
@@ -235,11 +234,8 @@ pkgs.testers.runNixOSTest {
         client.bind((peer, 0))
         try:
             client.connect((destination, 17440))
-        except OSError as error:
-            if allow == "yes" or (
-                not isinstance(error, TimeoutError)
-                and error.errno not in (errno.ECONNREFUSED, errno.ECONNRESET)
-            ):
+        except TimeoutError:
+            if allow == "yes":
                 raise
         else:
             assert allow == "yes", "out-of-scope peer established a connection"
