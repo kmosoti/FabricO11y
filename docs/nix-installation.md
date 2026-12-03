@@ -103,7 +103,8 @@ interfaces, enable `services.fabrico11y.remoteProxy`:
   `FreeBind = true`) and `systemd-socket-proxyd` forwards to unbracketed
   `::1:17440` (required because `systemd-socket-proxyd` splits `HOST:PORT` on
   the final colon without stripping brackets). The ingress socket starts in
-  `multi-user.target` after `network-online.target`.
+  `multi-user.target` after `network-online.target`. The ingress socket applies
+  the configured address filter before passing the connection to the proxy.
 - **Forwarding node (`role = "egress"`):** Keep `serverConfigFile = null`, set
   `remoteProxy.enable = true`, and point `remoteProxy.remoteEndpoint` at the
   receiver's mesh address. Spindle forwards to `[::1]:17440`, and

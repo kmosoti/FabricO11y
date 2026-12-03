@@ -381,6 +381,11 @@ in
         socketConfig = {
           NoDelay = true;
         }
+        // lib.optionalAttrs isIngress {
+          # The started service's policy does not filter the socket inherited from PID 1.
+          IPAddressDeny = "any";
+          IPAddressAllow = proxyIpAllow;
+        }
         // lib.optionalAttrs (isIngress && proxy.freeBind) {
           FreeBind = true;
         }

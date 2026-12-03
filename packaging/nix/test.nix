@@ -62,6 +62,7 @@ pkgs.testers.runNixOSTest {
     ${pkgs.lib.optionalString (stateVersion == "26.11") "from datetime import timedelta"}
     import json
     import shlex
+    import textwrap
     import time
 
     def as_fabric(command):
@@ -207,14 +208,50 @@ pkgs.testers.runNixOSTest {
         "systemctl show -p ExecStart --value fabrico11y-remote-proxy.service"
     )
     assert "--exit-idle-time=60s" in proxy_exec and "127.0.0.1:17440" in proxy_exec, proxy_exec
-    proxy_ip_deny = machine.succeed(
-        "systemctl show -p IPAddressDeny --value fabrico11y-remote-proxy.service"
-    )
-    assert "0.0.0.0/0" in proxy_ip_deny or "any" in proxy_ip_deny, proxy_ip_deny
-    proxy_ip_allow = machine.succeed(
-        "systemctl show -p IPAddressAllow --value fabrico11y-remote-proxy.service"
-    )
-    assert "127.0.0.0/8" in proxy_ip_allow and "2001:db8::/64" in proxy_ip_allow, proxy_ip_allow
+    for proxy_unit in (proxy_socket, "fabrico11y-remote-proxy.service"):
+        proxy_ip_deny = machine.succeed(
+            f"systemctl show -p IPAddressDeny --value {proxy_unit}"
+        )
+        assert "0.0.0.0/0" in proxy_ip_deny or "any" in proxy_ip_deny, proxy_ip_deny
+        proxy_ip_allow = machine.succeed(
+            f"systemctl show -p IPAddressAllow --value {proxy_unit}"
+        )
+        assert "127.0.0.0/8" in proxy_ip_allow and "2001:db8::/64" in proxy_ip_allow, proxy_ip_allow
+
+    mesh_addresses = ("2001:db8::10", "2001:db8::20", "2001:db9::20")
+    for address in mesh_addresses:
+        machine.succeed(f"ip -6 address add {address}/128 dev lo nodad")
+    allowed, refused = mesh_addresses[1:]
+    for peer in (allowed, refused):
+        machine.succeed(f"ip -6 route get {mesh_addresses[0]} from {peer}")
+    peer_check = """
+    import errno
+    import socket
+    import sys
+
+    peer, destination, allow = sys.argv[1:]
+    with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as client:
+        client.settimeout(2)
+        client.bind((peer, 0))
+        try:
+            client.connect((destination, 17440))
+        except OSError as error:
+            if allow == "yes" or (
+                not isinstance(error, TimeoutError)
+                and error.errno not in (errno.ECONNREFUSED, errno.ECONNRESET)
+            ):
+                raise
+        else:
+            assert allow == "yes", "out-of-scope peer established a connection"
+            assert client.getpeername()[0] == destination
+    """
+    for peer, allow in ((allowed, "yes"), (refused, "no"), (allowed, "yes")):
+        machine.succeed(
+            f"${pkgs.python3}/bin/python3 -c {shlex.quote(textwrap.dedent(peer_check))} "
+            f"{peer} {mesh_addresses[0]} {allow}"
+        )
+    for address in reversed(mesh_addresses):
+        machine.succeed(f"ip -6 address del {address}/128 dev lo")
     machine.wait_until_succeeds(f"{observer} show-environment", timeout=deadline)
     machine.fail(f"{observer} is-active fabric-server.service")
 
