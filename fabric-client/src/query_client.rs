@@ -605,7 +605,7 @@ mod tests {
             );
             release.send(()).unwrap();
             blocker.await.unwrap();
-            tokio::time::timeout(
+            let _returned_slot = tokio::time::timeout(
                 Duration::from_secs(2),
                 client.private_credential_read.as_ref().unwrap().acquire(),
             )
